@@ -73,6 +73,13 @@ apptainer pull images/accessmod.sif       docker://fredmoser/accessmod:5.9.0
 apptainer pull images/accessmodinputs.sif docker://ptimoner/accessmodinputs:0.3
 ```
 
+The input-preparation image (`accessmodinputs:0.3`) contains R 4.5.0 with
+sf 1.1.1, terra 1.9.34, dplyr 1.2.1, elevatr 0.99.1, glue 1.8.1, rstac 1.0.1,
+purrr 1.2.2, stringr 1.6.0, isocountry 0.6.0, tidyr 1.3.2,
+landscapemetrics 2.2.1, DBI 1.3.0 and duckdb 1.5.4 (with the spatial and
+httpfs extensions). `Dockerfile` rebuilds it with the same versions of these
+packages; pulling the image is the exact environment used for the results.
+
 ---
 
 ## Running

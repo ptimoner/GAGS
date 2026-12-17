@@ -15,12 +15,14 @@ RUN R -e "install.packages('remotes', repos='https://cloud.r-project.org/')"
 # Install CRAN packages that don't need a pinned version
 RUN R -e "install.packages('osmdata', dependencies = TRUE)"
 
-# Install CRAN packages at pinned versions
+# Install CRAN packages at pinned versions (= versions in the image
+# ptimoner/accessmodinputs:0.3). terra comes last: installing the other
+# packages with their dependencies can pull a newer terra, which the last step
+# then replaces with the pinned version.
 RUN R -e "\
   pkgs <- c( \
     sf = '1.1-1', \
     dplyr = '1.2.1', \
-    terra = '1.9-27', \
     elevatr = '0.99.1', \
     glue = '1.8.1', \
     rstac = '1.0.1', \
@@ -30,7 +32,8 @@ RUN R -e "\
     tidyr = '1.3.2', \
     landscapemetrics = '2.2.1', \
     DBI = '1.3.0', \
-    duckdb = '1.5.4' \
+    duckdb = '1.5.4', \
+    terra = '1.9-34' \
   ); \
   for (pkg in names(pkgs)) { \
     remotes::install_version(pkg, version = pkgs[[pkg]], repos = 'https://cloud.r-project.org/', dependencies = TRUE) \
