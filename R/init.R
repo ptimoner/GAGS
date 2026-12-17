@@ -1,3 +1,11 @@
+# =============================================================================
+# init.R - shared set-up for get_inputs.R (sourced at its start)
+# Loads packages and helpers, reads the cities and the task config, selects the
+# cities of this Slurm array task and creates the tmp input folder.
+# Command-line arguments are those of sh/analysis.sh: [7] population cache,
+# [8] GHS-UCDB footprint gpkg, [10] task id.
+# =============================================================================
+
 # libraries ----------------------------------------------------------------
 library(sf)
 library(dplyr)
@@ -9,20 +17,13 @@ library(purrr)
 library(stringr)
 library(DBI)
 library(duckdb)
-# library(osmdata)
 library(isocountry)
 library(tidyr)
 library(landscapemetrics)
 source("/UGA/R/functions.R")
-# options(osmdata.base_url = "https://overpass.kumi.systems/api/interpreter")
 
 log_error_file <- "/out/log_errors.txt"
 no_green_space_file <- "/out/no_green_space.txt"
-green_space_overpass_file <- "/out/green_space_overpass.txt"
-
-# Debug
-# config_file <- read.csv("/UGA/data/inputs/cities_iso_task.csv")
-# cities <- st_read("/UGA/data/inputs/cities_iso_task.gpkg")
 
 # Load cities and config file
 cities <- st_read("/cities.gpkg")
@@ -34,9 +35,6 @@ if (!all(config_file$ID_UC_G0 %in% cities$ID_UC_G0)) {
   stop("City IDs in config file and cities file do not match.")
 }
 
-# Debug
-# task_id <- 5948
-
 # Get task ID
 task_id <- as.numeric(commandArgs(trailingOnly = TRUE)[10])
 message("Task ID: ", task_id)
@@ -46,7 +44,6 @@ message("Number of cities in this chunk: ", nrow(cities_chunk))
 
 # Set up population cache directory
 pop_cache_base <- commandArgs(trailingOnly = TRUE)[7]
-# pop_cache_base <-  "/home/users/t/timoner/UGA/data/pop_cache"
 
 # Create population cache directory if it doesn't exist
 if (!dir.exists(pop_cache_base)) {

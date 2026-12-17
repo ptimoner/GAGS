@@ -1,4 +1,10 @@
 #!/bin/bash
+# =============================================================================
+# run.sh - submit the whole pipeline as a Slurm job array
+# Usage: bash run.sh <output_dir> <config.csv>
+#   config.csv: one row per city with columns ID_UC_G0, iso3, task_id
+#   One array task per task_id runs sh/analysis.sh (get_inputs + AccessMod).
+# =============================================================================
 
 # Check if argument is provided
 if [ -z "$1" ]; then
@@ -25,17 +31,10 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 1
 fi
 
-# Extract directory and base name (without extension)
+# City hulls with iso3 and task_id: cities_iso_task.gpkg next to the config
+# (made by R/create_config_table.R)
 DIR_CONFIG=$(dirname "$CONFIG_FILE")
-# BASENAME=$(basename "$CONFIG_FILE" .csv)
-# echo "Config file directory: $DIR_CONFIG"
-# echo "Config file base name: $BASENAME"
 GPK_FILE="$DIR_CONFIG/cities_iso_task.gpkg"
-
-# if [ ! -f "$GPK_FILE" ]; then
-#     echo "Matching GPK file $GPK_FILE does not exist. Exiting."
-#     exit 1
-# fi
 
 
 # Extract unique task IDs from CSV (column 3), remove quotes
@@ -82,8 +81,7 @@ fi
 
 
 mkdir -p "$OUTPUT_DIR/slurm_reports_v2_fix"
-# Get the current date and time in the format YYYYMMDDHHMMSS
-# TIMESTAMP=$(date +%Y%m%d%H%M%S)
+# Results go to $OUTPUT_DIR/$TIMESTAMP (name of this run)
 TIMESTAMP="20261216_fix_no_barriers"
 RESULTS_DIR="$OUTPUT_DIR/$TIMESTAMP"
 # If doesn't exist, create it
@@ -117,20 +115,15 @@ if [ ! -f "$CITY_FOOTPRINT" ]; then
     exit 1
 fi
 
-# Check if tmp folder exists, if so remove it to avoid issues with previous runs
+# Parent folder of the per-task tmp input folders (see sh/analysis.sh)
 MAIN_TMP_DIR="$RUN_DIR/data/inputs/tmp/"
 mkdir -p "$MAIN_TMP_DIR"
 
-# Job configuration
-# PART_NAME="public-longrun-cpu"
-# JOB_TIME=14-00:00:00
-# PART_NAME="shared-cpu"
+# Slurm job configuration (per array task)
 JOB_TIME="4:00:00"
 PART_NAME="shared-cpu"
 JOB_NTASKS=1
 JOB_CPUS_TASK=3
-# JOB_MEM="200G"
-# JOB_MEM="50G"
 JOB_MEM="30G"
 # Count how many tasks
 TASK_COUNT=$(echo "$TASK_ID" | tr ',' '\n' | wc -l)
@@ -178,7 +171,3 @@ sbatch \
     --cpus-per-task="$JOB_CPUS_TASK" \
     --mail-type="$JOB_MAIL" \
     "$RUN_DIR/sh/analysis.sh" "${PARAM[@]}"
-
-
-
-# --mem="$JOB_MEM" \

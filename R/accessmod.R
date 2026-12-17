@@ -1,3 +1,17 @@
+# =============================================================================
+# accessmod.R - travel time to green space, per city, definition and scenario
+# -----------------------------------------------------------------------------
+# Called by sh/analysis.sh inside the AccessMod image. For each city folder in
+# /in (written by get_inputs.R), for each green-space definition (conservative
+# "C", wide "W") and each speed scenario in data/inputs/scenarios/:
+#   /out/<ISO3>_<ID>/<definition>/travel_time_<scenario>.tif
+#   /out/<ISO3>_<ID>/<definition>/stats_<scenario>.csv
+#     population (65+ or under 65) per travel-time minute inside the footprint
+# Cities with all outputs already present are skipped. The city's input
+# folder is deleted at the end.
+# Analysis settings (anisotropic, knight move, ...) are in config.json.
+# =============================================================================
+
 # Load accessMod environment
 source("global.R")
 options(warn=-1)
@@ -29,18 +43,13 @@ conf <- tryCatch({
 # Get location from argument or default
 location <- "default"
 
-# Debug
-# in_dir <- "/UGA/data/inputs/tmp/10"
-# Input dir
-# In analysis.sh in = > "$RUN_DIR/data/inputs/tmp/${PARAM[6]}"; it includes the task ID
+# Input dir: the task's tmp folder written by get_inputs.R (bound by analysis.sh)
 in_dir <- "/in"
 
-# Debug
-i <- 1
 # List of input directories (one per city)
 input_dirs <- list.dirs(in_dir, recursive = FALSE, full.names = TRUE)
-# To check in other input dir if no DEM
-TMP_DIR <- "/home/users/t/timoner/UGA/data/inputs/tmp"
+# If a city folder has no DEM, look for complete inputs in other tmp folders
+TMP_DIR <- "/UGA/data/inputs/tmp"   # = $RUN_DIR/data/inputs/tmp
 for (i in seq_along(input_dirs)) {
   # Path to inputs
   input_dir <- input_dirs[i]
@@ -49,7 +58,6 @@ for (i in seq_along(input_dirs)) {
   merged_land_cover_path <- file.path(input_dir, "landcover_merged.tif")
   pop_65plus_path <- file.path(input_dir, "pop_65plus.tif")
   pop_u65_path <- file.path(input_dir, "pop_u65.tif")
-  # green_area_path <- file.path(input_dir, "green_space_points.shp")
   green_space_points_conservative_path <- file.path(input_dir, "green_space_points_conservative.shp")
   green_space_points_wide_path <- file.path(input_dir, "green_space_points_wide.shp")
   green_space_raster_conservative_path <- file.path(input_dir, "green_space_raster_conservative.tif")
@@ -69,7 +77,6 @@ for (i in seq_along(input_dirs)) {
       merged_land_cover_path <- file.path(input_dir, "landcover_merged.tif")
       pop_65plus_path <- file.path(input_dir, "pop_65plus.tif")
       pop_u65_path <- file.path(input_dir, "pop_u65.tif")
-      # green_area_path <- file.path(input_dir, "green_space_points.shp")
       green_space_points_conservative_path <- file.path(input_dir, "green_space_points_conservative.shp")
       green_space_points_wide_path <- file.path(input_dir, "green_space_points_wide.shp")
       green_space_raster_conservative_path <- file.path(input_dir, "green_space_raster_conservative.tif")
@@ -104,12 +111,6 @@ for (i in seq_along(input_dirs)) {
     write(msg, file = log_error_file, append = TRUE)
     next
   }
-  # if (!file.exists(green_area_path)) {
-  #   msg <- sprintf("Green area file not found for input directory %s, skipping...", input_dir)
-  #   message(msg)
-  #   write(msg, file = log_error_file, append = TRUE)
-  #   next
-  # }
   if (!file.exists(green_space_points_conservative_path) && !file.exists(green_space_points_wide_path)) {
     msg <- sprintf("Green space points file not found for input directory %s, skipping...", input_dir)
     message(msg)
@@ -269,15 +270,6 @@ for (i in seq_along(input_dirs)) {
           flags = c("overwrite", "quiet")
         )
       }
-      # if (!amVectExists("vGreenAreas__pr")) {
-      #   execGRASS("v.in.ogr",
-      #     flags = c("overwrite", "w", "2"), # overwrite, lowercase, 2d only,
-      #     input = green_area_path,
-      #     key = "cat",
-      #     output = "vGreenAreas__pr",
-      #     snap = 0.0001
-      #   )
-      # }
       if (file.exists(green_space_points_conservative_path) && !amVectExists("vGreenAreasC__pr")) {
         execGRASS("v.in.ogr",
           flags = c("overwrite", "w", "2"), # overwrite, lowercase, 2d only,
@@ -331,7 +323,6 @@ for (i in seq_along(input_dirs)) {
       green_space_raster_label <- "rGreenSpaceW__pr"
       result_dir_def <- result_dir_wide
     }
-    # result_dir_def <- ifelse(green_space_def == "C", result_dir_conservative, result_dir_wide)
     message("Result directory for green space definition ", green_space_def, ": ", result_dir_def)
     for (j in seq_along(travel_scenarios_path)) {
       t1 <- Sys.time()
@@ -352,27 +343,11 @@ for (i in seq_along(input_dirs)) {
       output_folder <- file.path(location_path, location, "output", conf_hash)
       dir.create(output_folder, showWarnings = FALSE, recursive = TRUE)
 
-      # Run AccessMod analysis with replay function
-      # amGrassNS(
-      #   mapset = project_name,
-      #   location = project_name,
-      #   {
-      #     exportedDirs <- amAnalysisReplayExec(conf, exportDirectory = output_folder)
-      #     # Read travel time raster and export to results directory, and compute stats
-      #     # travelTime <- read_RAST("rTravelTime__pr")
-      #     execGRASS("r.out.gdal",
-      #       flags = c("overwrite", "f", "m"),
-      #       input = "rTravelTime__pr",
-      #       output = output_travel_time,
-      #       format = "GTiff",
-      #       createopt = "TFW=YES"
-      #     )
-      #     pop_vs_time <- amGetRasterStatZonal(
-      #       pop_layer,
-      #       "rTravelTime__pr"
-      #     )
-      #   }
-      # )
+      # Run AccessMod (travel time from the green-space edge points), then:
+      #   - set green cells to 0 (people living in green space have access)
+      #   - mask travel time and population with the city footprint
+      #   - export the travel-time raster and the population per minute
+      #     (zonal stats) for this scenario
 
       amGrassNS(
         mapset = project_name,

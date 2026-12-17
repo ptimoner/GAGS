@@ -1,44 +1,18 @@
-# binding sf dataframes (kept for compatibility / potential OSM fallback)
-safe_bind_sf <- function(x_list, crs_target) {
-  x_list <- Filter(function(x) {
-    !is.null(x) &&
-      inherits(x, "sf") &&
-      nrow(x) > 0 &&
-      length(st_geometry(x)) > 0 &&
-      !all(st_is_empty(st_geometry(x)))
-  }, x_list)
-
-  if (length(x_list) == 0) return(NULL)
-
-  # force same CRS before binding
-  x_list <- lapply(x_list, function(x) st_transform(x, crs_target))
-
-  # bind safely
-  out <- dplyr::bind_rows(x_list)
-  if (!inherits(out, "sf") || nrow(out) == 0) return(NULL)
-
-  out
-}
-
-# Clip AND reproject — used only where a clean vector output is needed (greenspace)
-clip_clean_sf <- function(x, city_valid, utm_crs, geom_type = c("LINESTRING", "POLYGON", "MULTIPOLYGON")) {
-  geom_type <- match.arg(geom_type)
-
-  if (is.null(x) || !inherits(x, "sf") || nrow(x) == 0) return(NULL)
-
-  x <- st_make_valid(x)
-  x <- suppressWarnings(st_intersection(x, city_valid))
-  x <- x[!st_is_empty(st_geometry(x)), , drop = FALSE]
-  if (nrow(x) == 0) return(NULL)
-
-  x <- st_collection_extract(x, geom_type, warn = FALSE)
-  if (nrow(x) == 0) return(NULL)
-
-  st_transform(x, utm_crs)
-}
+# =============================================================================
+# functions.R - helpers for get_inputs.R (via init.R) and accessmod.R
+#   prep_sf()                       clean geometries and reproject to UTM
+#   extract_source_tag()            read an OSM tag from Overture source_tags
+#   filter_access_public()          drop green spaces with restricted access
+#   filter_intermittent_seasonal()  drop intermittent/seasonal water features
+#   summarise_greenspace_tags()     green-space summary table per city
+#   ovt_s3(), ovt_read_bbox()       query Overture (OSM-sourced) by bbox
+#   make_mass_preserving_100m()     reproject population keeping totals
+#   check_inputs_exist()            find complete inputs from a previous run
+#   greenspace_metrics()            landscape metrics of green space per city
+# =============================================================================
 
 # Geometry normalisation + reproject — for features only used as rasters.
-# Spatial clipping is handled implicitly by the wc_city_utm raster template.
+# Clipping is done implicitly by rasterizing on the buffered landcover grid.
 prep_sf <- function(x, utm_crs, geom_type = c("LINESTRING", "POLYGON")) {
   geom_type <- match.arg(geom_type)
 
@@ -106,24 +80,6 @@ filter_access_public <- function(x) {
 
   if (nrow(x) == 0) NULL else x
 }
-
-# # function to filter the accessibility of green spaces (OLD ONE)
-# # NOTE: Overture OSM-derived data does not carry 'access' or 'other_tags' columns
-# # directly; this function passes through silently if those columns are absent.
-# filter_access_public <- function(x) {
-#   if (is.null(x) || !inherits(x, "sf") || nrow(x) == 0) return(NULL)
-
-#   if ("access" %in% names(x)) {
-#     x <- x |> filter(is.na(access) | !access %in% c("private", "no"))
-#   } else if ("other_tags" %in% names(x)) {
-#     x <- x |>
-#       mutate(access_tag = str_match(other_tags, '"access"=>"([^"]+)"')[, 2]) |>
-#       filter(is.na(access_tag) | !access_tag %in% c("private", "no")) |>
-#       select(-access_tag)
-#   }
-
-#   if (nrow(x) == 0) NULL else x
-# }
 
 # function to filter the seasonality of waterways
 # Overture water features expose 'is_intermittent' as a dedicated boolean
@@ -233,50 +189,6 @@ summarise_greenspace_tags <- function(gs_classified, city_area_km2, city_id, iso
     dplyr::arrange(factor(scope, levels = c("wide", "conservative", "wide_only")), subtype, dplyr::desc(area_km2))
 }
 
-# # function to filter the seasonality of waterways (OLD ONE)
-# # NOTE: Overture OSM-derived data does not carry 'intermittent', 'seasonal',
-# # 'amenity', or 'tunnel' as direct columns; passes through silently if absent.
-# filter_intermittent_seasonal <- function(x) {
-#   if (is.null(x) || !inherits(x, "sf") || nrow(x) == 0) return(NULL)
-
-#   # ---- intermittent ----------------------------------------------------
-#   if ("intermittent" %in% names(x)) {
-#     x <- x |> dplyr::filter(is.na(intermittent) | intermittent != "yes")
-#   } else if ("other_tags" %in% names(x)) {
-#     x <- x |> dplyr::filter(!stringr::str_detect(other_tags, '"intermittent"=>"yes"'))
-#   }
-
-#   # ---- seasonal --------------------------------------------------------
-#   if ("seasonal" %in% names(x)) {
-#     x <- x |> dplyr::filter(is.na(seasonal) | !seasonal %in% c("yes", "summer", "winter"))
-#   } else if ("other_tags" %in% names(x)) {
-#     x <- x |> dplyr::filter(
-#       !stringr::str_detect(
-#         other_tags,
-#         '"seasonal"=>"yes"|\"seasonal\"=>\"summer\"|\"seasonal\"=>\"winter\"'
-#       )
-#     )
-#   }
-
-#   # ---- amenity = fountain (exclude) ------------------------------------
-#   if ("amenity" %in% names(x)) {
-#     x <- x |> dplyr::filter(is.na(amenity) | amenity != "fountain")
-#   } else if ("other_tags" %in% names(x)) {
-#     x <- x |> dplyr::filter(!stringr::str_detect(other_tags, '"amenity"=>"fountain"'))
-#   }
-
-#   # ---- culvert / tunnel logic ------------------------------------------
-#   if ("tunnel" %in% names(x)) {
-#     x <- x |> dplyr::filter(is.na(tunnel) | !tunnel %in% c("yes", "culvert"))
-#   } else if ("other_tags" %in% names(x)) {
-#     x <- x |> dplyr::filter(
-#       !stringr::str_detect(other_tags, '"tunnel"=>"yes"|\"tunnel\"=>\"culvert\"')
-#     )
-#   }
-
-#   if (nrow(x) == 0) NULL else x
-# }
-
 
 # Overture helpers --------------------------------------------------------
 
@@ -289,60 +201,8 @@ ovt_s3 <- function(theme, type, release) {
 # con     : active DuckDB connection (with spatial + httpfs loaded)
 # bb      : sf bbox for the city (WGS 84)
 # release : Overture release string, e.g. "2026-06-17.0"
-# ovt_read_bbox <- function(con, bb, theme, type, where = "TRUE", release) {
-#   path <- ovt_s3(theme, type, release)
-#   sql <- glue::glue("
-#     SELECT *
-#     FROM read_parquet('{path}')
-#     WHERE
-#       bbox.xmin <= {bb['xmax']}
-#       AND bbox.xmax >= {bb['xmin']}
-#       AND bbox.ymin <= {bb['ymax']}
-#       AND bbox.ymax >= {bb['ymin']}
-#       AND regexp_matches(cast(sources AS VARCHAR), '(?i)openstreetmap|osm')
-#       AND ({where})
-#   ")
-
-#   x <- tryCatch(DBI::dbGetQuery(con, sql), error = function(e) {
-#     message("Overture query failed: ", e$message); NULL
-#   })
-#   if (is.null(x) || nrow(x) == 0) return(NULL)
-#   geom_col <- intersect(c("geometry", "geom"), names(x))[1]
-#   if (is.na(geom_col)) { message("No geometry column returned."); return(NULL) }
-#   geom_sf <- sf::st_as_sfc(x[[geom_col]], EWKB = TRUE, crs = 4326)
-#   x[[geom_col]] <- NULL
-#   sf::st_sf(x, geometry = geom_sf, crs = 4326)
-# }
-
-# # ST_AsWKB(geometry) AS geometry to avoid a "reading wkb type 0" error
-# ovt_read_bbox <- function(con, bb, theme, type, where = "TRUE", release) {
-#   path <- ovt_s3(theme, type, release)
-#   sql <- glue::glue("
-#     SELECT * EXCLUDE (geometry), ST_AsWKB(geometry) AS geometry
-#     FROM read_parquet('{path}')
-#     WHERE
-#       bbox.xmin <= {bb['xmax']}
-#       AND bbox.xmax >= {bb['xmin']}
-#       AND bbox.ymin <= {bb['ymax']}
-#       AND bbox.ymax >= {bb['ymin']}
-#       AND geometry IS NOT NULL
-#       AND NOT ST_IsEmpty(geometry)
-#       AND regexp_matches(cast(sources AS VARCHAR), '(?i)openstreetmap|osm')
-#       AND ({where})
-#   ")
-#   x <- tryCatch(DBI::dbGetQuery(con, sql), error = function(e) {
-#     message("Overture query failed: ", e$message); NULL
-#   })
-#   if (is.null(x) || nrow(x) == 0) return(NULL)
-#   geom_col <- intersect(c("geometry", "geom"), names(x))[1]
-#   if (is.na(geom_col)) { message("No geometry column returned."); return(NULL) }
-#   geom_sf <- sf::st_as_sfc(x[[geom_col]], EWKB = TRUE, crs = 4326)
-#   x[[geom_col]] <- NULL
-#   sf::st_sf(x, geometry = geom_sf, crs = 4326)
-# }
-
-
-# ST_AsWKB(geometry) AS geometry to avoid a "reading wkb type 0" error
+# Geometry is read with ST_AsWKB() to avoid a "reading wkb type 0" error.
+# Errors in green-space queries are written to log_file (see get_inputs.R).
 ovt_read_bbox <- function(con, bb, theme, type, where = "TRUE", release,
                           select_cols = "id, subtype, class, sources, bbox", log_file = NULL, greenspace = FALSE, city_id = NULL) {
   path <- ovt_s3(theme, type, release)
@@ -385,38 +245,6 @@ make_mass_preserving_100m <- function(r_counts_wgs, template_100m) {
   r_dens_utm100 * a_tgt
 }
 
-# # safe_osmdata kept for reference / potential fallback
-# safe_osmdata <- function(query, max_tries = 5, wait = 10, overpass_urls = NULL, log_file = NULL, city_id = NULL) {
-#   if (is.null(overpass_urls)) {
-#     overpass_urls <- c(
-#       "https://overpass-api.de/api/interpreter",
-#       "https://lz4.overpass-api.de/api/interpreter",
-#       "https://z.overpass-api.de/api/interpreter"
-#     )
-#   }
-#   overpass_urls <- sample(overpass_urls)
-#   for (url in overpass_urls) {
-#     message("Trying Overpass server: ", url)
-#     ok <- tryCatch({ osmdata::set_overpass_url(url); TRUE }, error = function(e) {
-#       message("Server setup failed: ", e$message); FALSE
-#     })
-#     if (!ok) next
-#     for (i in seq_len(max_tries)) {
-#       result <- tryCatch(osmdata::osmdata_sf(query), error = function(e) {
-#         message("Attempt ", i, " failed: ", e$message); NULL
-#       })
-#       if (!is.null(result)) { message("OSM query successful!"); return(result) }
-#       if (i < max_tries) Sys.sleep(wait)
-#     }
-#     message("Switching to next Overpass server...")
-#   }
-#   message("All servers failed.")
-#   if (!is.null(log_file)) {
-#     write(paste(Sys.time(), "All Overpass servers failed for query. City ID:", city_id), file = log_file, append = TRUE)
-#   }
-#   return(NULL)
-# }
-
 check_inputs_exist <- function(iso_id, tmp_dir = TMP_DIR) {
 
   expected_files <- c(
@@ -452,52 +280,6 @@ check_inputs_exist <- function(iso_id, tmp_dir = TMP_DIR) {
   return("")
 }
 
-
-check_city_killed <- function(city_ids,
-                              folder = "/home/users/t/timoner/test/slurm_reports") {
-  files <- list.files(folder, pattern = "\\.out$", full.names = TRUE)
-  results <- list()
-  for (city_id in city_ids) {
-    print(paste0("Checking if city ID ", city_id, " was killed..."))
-    pattern_city <- paste0("Processing city ID: ", city_id, "\\b")
-
-    for (f in files) {
-
-      lines <- readLines(f, warn = FALSE)
-
-      proc_idx <- grep(pattern_city, lines)
-
-      if (length(proc_idx) == 0) next
-
-      all_proc_idx <- grep("Processing city", lines)
-
-      for (idx in proc_idx) {
-
-        # next processing line position
-        next_idx <- min(all_proc_idx[all_proc_idx > idx], na.rm = TRUE)
-
-        if (is.infinite(next_idx)) {
-          next_idx <- length(lines)
-        }
-
-        block <- lines[idx:next_idx]
-
-        killed_idx <- grep("Killed", block, ignore.case = TRUE)
-
-        killed_flag <- length(killed_idx) > 0
-
-        results[[length(results) + 1]] <- data.frame(
-          file = f,
-          processing_line = lines[idx],
-          killed = killed_flag,
-          killed_line = if (killed_flag) block[killed_idx[1]] else NA_character_,
-          stringsAsFactors = FALSE
-        )
-      }
-    }
-  }
-  do.call(rbind, results)
-}
 
 # Using directly the rasterized green space raster instead of landcover_final and greenspace polygons
 greenspace_metrics <- function (result_dir, greenspace_raster, city_id, iso3, suffix = "") {
