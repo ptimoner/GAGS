@@ -1,14 +1,17 @@
 #!/bin/bash
 # =============================================================================
 # run.sh - submit the whole pipeline as a Slurm job array
-# Usage: bash run.sh <output_dir> <config.csv>
+# Usage: bash run.sh <output_dir> <config.csv> [run_name]
 #   config.csv: one row per city with columns ID_UC_G0, iso3, task_id
+#   run_name:   results folder inside output_dir (default: YYYYMMDDHHMMSS)
 #   One array task per task_id runs sh/analysis.sh (get_inputs + AccessMod).
+# Images: $RUN_DIR/images/{accessmod,accessmodinputs}.sif by default, or set
+#   ACCESSMOD_IMAGE / GETINPUTS_IMAGE to other paths.
 # =============================================================================
 
 # Check if argument is provided
 if [ -z "$1" ]; then
-    echo "Usage: $0 <output_directory> <config_file_path>"
+    echo "Usage: $0 <output_directory> <config_file_path> [run_name]"
     exit 1
 fi
 
@@ -21,7 +24,7 @@ fi
 
 # Check second argument for csv file path
 if [ -z "$2" ]; then
-    echo "Usage: $0 <output_directory> <config_file_path>"
+    echo "Usage: $0 <output_directory> <config_file_path> [run_name]"
     exit 1
 fi
 
@@ -64,9 +67,9 @@ else
   exit 1
 fi
 
-# Get singularity images
-ACCESSMOD_IMAGE="/home/users/t/timoner/images/accessmod.sif"
-GETINPUTS_IMAGE="/home/users/t/timoner/images/accessmodinputs_v2.sif"
+# Apptainer images (override with environment variables)
+ACCESSMOD_IMAGE="${ACCESSMOD_IMAGE:-$RUN_DIR/images/accessmod.sif}"
+GETINPUTS_IMAGE="${GETINPUTS_IMAGE:-$RUN_DIR/images/accessmodinputs.sif}"
 
 # Check if images exist
 if [ ! -f "$ACCESSMOD_IMAGE" ]; then
@@ -80,14 +83,12 @@ if [ ! -f "$GETINPUTS_IMAGE" ]; then
 fi
 
 
-mkdir -p "$OUTPUT_DIR/slurm_reports_v2_fix"
-# Results go to $OUTPUT_DIR/$TIMESTAMP (name of this run)
-TIMESTAMP="20261216_fix_no_barriers"
+# Results go to $OUTPUT_DIR/$TIMESTAMP (name of this run), Slurm logs to
+# $RESULTS_DIR/slurm_reports/
+TIMESTAMP="${3:-$(date +%Y%m%d%H%M%S)}"
 RESULTS_DIR="$OUTPUT_DIR/$TIMESTAMP"
-# If doesn't exist, create it
-if [ ! -d "$RESULTS_DIR" ]; then
-    mkdir -p "$RESULTS_DIR"
-fi
+SLURM_DIR="$RESULTS_DIR/slurm_reports"
+mkdir -p "$SLURM_DIR"
 
 
 # Remove ISO folder that contains .lock folders; means that
@@ -120,6 +121,7 @@ MAIN_TMP_DIR="$RUN_DIR/data/inputs/tmp/"
 mkdir -p "$MAIN_TMP_DIR"
 
 # Slurm job configuration (per array task)
+JOB_NAME="uga"
 JOB_TIME="4:00:00"
 PART_NAME="shared-cpu"
 JOB_NTASKS=1
@@ -162,7 +164,7 @@ echo "NUMBER OF JOBS: $NUM_JOBS"
 
 sbatch \
     --array="$TASK_ID" \
-    --output="$OUTPUT_DIR/slurm_reports_v2_fix/%A_%a.out" \
+    --output="$SLURM_DIR/%A_%a.out" \
     --job-name="$JOB_NAME" \
     --partition="$PART_NAME" \
     --time="$JOB_TIME" \
