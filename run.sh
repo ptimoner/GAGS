@@ -1,0 +1,184 @@
+#!/bin/bash
+
+# Check if argument is provided
+if [ -z "$1" ]; then
+    echo "Usage: $0 <output_directory> <config_file_path>"
+    exit 1
+fi
+
+# Check if directory exists
+OUTPUT_DIR=$1
+if [ ! -d "$OUTPUT_DIR" ]; then
+    echo "Output directory $OUTPUT_DIR does not exist. Exiting."
+    exit 1
+fi
+
+# Check second argument for csv file path
+if [ -z "$2" ]; then
+    echo "Usage: $0 <output_directory> <config_file_path>"
+    exit 1
+fi
+
+CONFIG_FILE=$2
+if [ ! -f "$CONFIG_FILE" ]; then
+    echo "Config file $CONFIG_FILE does not exist. Exiting."
+    exit 1
+fi
+
+# Extract directory and base name (without extension)
+DIR_CONFIG=$(dirname "$CONFIG_FILE")
+# BASENAME=$(basename "$CONFIG_FILE" .csv)
+# echo "Config file directory: $DIR_CONFIG"
+# echo "Config file base name: $BASENAME"
+GPK_FILE="$DIR_CONFIG/cities_iso_task.gpkg"
+
+# if [ ! -f "$GPK_FILE" ]; then
+#     echo "Matching GPK file $GPK_FILE does not exist. Exiting."
+#     exit 1
+# fi
+
+
+# Extract unique task IDs from CSV (column 3), remove quotes
+TASK_ID=$(tail -n +2 "$CONFIG_FILE" \
+          | cut -d',' -f3 \
+          | tr -d '"' \
+          | grep -v '^$' \
+          | sort -u \
+          | paste -sd, -)
+
+TASK_ID=$(echo "$TASK_ID" | sed 's/^,*//; s/,*$//')
+# Check if TASK_ID is empty
+if [ -z "$TASK_ID" ]; then
+    echo "No task IDs found. Exiting."
+    exit 1
+fi
+
+# Script location
+RUN_DIR=$(realpath $(dirname $0))
+
+# Is slurm management available (cluster)
+if command -v sinfo >/dev/null 2>&1
+then
+  echo "Slurm Workload Manager is installed"
+else
+  echo "Slurm Workload Manager is not installed. Exiting."
+  exit 1
+fi
+
+# Get singularity images
+ACCESSMOD_IMAGE="/home/users/t/timoner/images/accessmod.sif"
+GETINPUTS_IMAGE="/home/users/t/timoner/images/accessmodinputs_v2.sif"
+
+# Check if images exist
+if [ ! -f "$ACCESSMOD_IMAGE" ]; then
+    echo "AccessMod image not found at $ACCESSMOD_IMAGE. Exiting."
+    exit 1
+fi
+
+if [ ! -f "$GETINPUTS_IMAGE" ]; then
+    echo "GetInputs image not found at $GETINPUTS_IMAGE. Exiting."
+    exit 1
+fi
+
+
+mkdir -p "$OUTPUT_DIR/slurm_reports_v2_fix"
+# Get the current date and time in the format YYYYMMDDHHMMSS
+# TIMESTAMP=$(date +%Y%m%d%H%M%S)
+TIMESTAMP="20261216_fix_no_barriers"
+RESULTS_DIR="$OUTPUT_DIR/$TIMESTAMP"
+# If doesn't exist, create it
+if [ ! -d "$RESULTS_DIR" ]; then
+    mkdir -p "$RESULTS_DIR"
+fi
+
+
+# Remove ISO folder that contains .lock folders; means that
+# The population is not complete
+POP_CACHE_BASE="$RUN_DIR/data/inputs/pop_cache"
+# Only proceed if the main pop cache folder exists
+if [ -d "$POP_CACHE_BASE" ]; then
+    # Loop over first-level subfolders (ISO3 folders)
+    for iso_dir in "$POP_CACHE_BASE"/*/; do
+        [ -d "$iso_dir" ] || continue          # skip if no folder matched
+        iso_dir="${iso_dir%/}"                  # remove trailing slash
+
+        # Check if any folder inside ends with .lock
+        if compgen -G "$iso_dir"/*.lock > /dev/null; then
+            rm -rf "$iso_dir"                   # remove entire ISO3 folder
+        fi
+    done
+fi
+
+# City footprint folder (used for clipping travel time rasters)
+CITY_FOOTPRINT="$RUN_DIR/data/inputs/ghs_ucdb_theme_general_characteristics_globe_r2024a.gpkg"
+# Check if exists
+if [ ! -f "$CITY_FOOTPRINT" ]; then
+    echo "City footprint file not found at $CITY_FOOTPRINT. Exiting."
+    exit 1
+fi
+
+# Check if tmp folder exists, if so remove it to avoid issues with previous runs
+MAIN_TMP_DIR="$RUN_DIR/data/inputs/tmp/"
+mkdir -p "$MAIN_TMP_DIR"
+
+# Job configuration
+# PART_NAME="public-longrun-cpu"
+# JOB_TIME=14-00:00:00
+# PART_NAME="shared-cpu"
+JOB_TIME="4:00:00"
+PART_NAME="shared-cpu"
+JOB_NTASKS=1
+JOB_CPUS_TASK=3
+# JOB_MEM="200G"
+# JOB_MEM="50G"
+JOB_MEM="30G"
+# Count how many tasks
+TASK_COUNT=$(echo "$TASK_ID" | tr ',' '\n' | wc -l)
+
+# Set JOB_MAIL depending on count
+if [ "$TASK_COUNT" -gt 5 ]; then
+    JOB_MAIL="NONE"
+else
+    JOB_MAIL="END,FAIL"
+fi
+
+PARAM=()
+PARAM[0]=$CONFIG_FILE
+PARAM[1]=$GPK_FILE
+PARAM[2]=$GETINPUTS_IMAGE
+PARAM[3]=$ACCESSMOD_IMAGE
+PARAM[4]=$RUN_DIR
+PARAM[5]=$RESULTS_DIR
+PARAM[6]=$POP_CACHE_BASE
+PARAM[7]=$CITY_FOOTPRINT
+PARAM[8]=$MAIN_TMP_DIR
+
+echo "Submitting job with the following parameters:"
+echo "CONFIG_FILE: ${PARAM[0]}"
+echo "GPK_FILE: ${PARAM[1]}"
+echo "GETINPUTS_IMAGE: ${PARAM[2]}"
+echo "ACCESSMOD_IMAGE: ${PARAM[3]}"
+echo "RUN_DIR: ${PARAM[4]}"
+echo "RESULTS_DIR: ${PARAM[5]}"
+echo "POP_CACHE_BASE: ${PARAM[6]}"
+echo "CITY_FOOTPRINT: ${PARAM[7]}"
+echo "MAIN_TMP_DIR: ${PARAM[8]}"
+# Count the number of items in the parameter array
+NUM_JOBS=$(echo "$TASK_ID" | tr ',' '\n' | wc -l)
+echo "NUMBER OF JOBS: $NUM_JOBS"
+
+sbatch \
+    --array="$TASK_ID" \
+    --output="$OUTPUT_DIR/slurm_reports_v2_fix/%A_%a.out" \
+    --job-name="$JOB_NAME" \
+    --partition="$PART_NAME" \
+    --time="$JOB_TIME" \
+    --ntasks="$JOB_NTASKS" \
+    --mem="$JOB_MEM" \
+    --cpus-per-task="$JOB_CPUS_TASK" \
+    --mail-type="$JOB_MAIL" \
+    "$RUN_DIR/sh/analysis.sh" "${PARAM[@]}"
+
+
+
+# --mem="$JOB_MEM" \
