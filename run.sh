@@ -129,13 +129,17 @@ if [ "$N_OLD" -gt 0 ]; then
     echo "Note: $N_OLD city input folder(s) from earlier runs in $MAIN_TMP_DIR will be reused."
 fi
 
-# Slurm job configuration (per array task)
+# Slurm job configuration (per array task). Can be set from the environment,
+# e.g. for very large cities:
+#   JOB_TIME=24:00:00 PART_NAME=public-cpu JOB_MEM=60G bash run.sh ...
+# ARRAY_MAX: maximum number of tasks running at once (empty = no limit)
 JOB_NAME="uga"
-JOB_TIME="4:00:00"
-PART_NAME="shared-cpu"
+JOB_TIME="${JOB_TIME:-4:00:00}"
+PART_NAME="${PART_NAME:-shared-cpu}"
 JOB_NTASKS=1
-JOB_CPUS_TASK=3
-JOB_MEM="30G"
+JOB_CPUS_TASK="${JOB_CPUS_TASK:-3}"
+JOB_MEM="${JOB_MEM:-30G}"
+ARRAY_SPEC="$TASK_ID${ARRAY_MAX:+%$ARRAY_MAX}"
 # Count how many tasks
 TASK_COUNT=$(echo "$TASK_ID" | tr ',' '\n' | wc -l)
 
@@ -167,12 +171,13 @@ echo "RESULTS_DIR: ${PARAM[5]}"
 echo "POP_CACHE_BASE: ${PARAM[6]}"
 echo "CITY_FOOTPRINT: ${PARAM[7]}"
 echo "MAIN_TMP_DIR: ${PARAM[8]}"
+echo "SLURM: partition $PART_NAME, time $JOB_TIME, memory $JOB_MEM, $JOB_CPUS_TASK CPUs, max running: ${ARRAY_MAX:-no limit}"
 # Count the number of items in the parameter array
 NUM_JOBS=$(echo "$TASK_ID" | tr ',' '\n' | wc -l)
 echo "NUMBER OF JOBS: $NUM_JOBS"
 
 sbatch \
-    --array="$TASK_ID" \
+    --array="$ARRAY_SPEC" \
     --output="$SLURM_DIR/%A_%a.out" \
     --job-name="$JOB_NAME" \
     --partition="$PART_NAME" \

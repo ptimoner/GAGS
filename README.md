@@ -98,7 +98,16 @@ bash run.sh <output_dir> data/inputs/cities_iso_task.csv [run_name]
 * `run_name` – results folder inside `output_dir` (default: date and time)
 
 Slurm settings (partition, time, memory, CPUs) are at the top of `run.sh`
-(default: `shared-cpu`, 4 h, 30 GB, 3 CPUs per task of 10 cities).
+(default: `shared-cpu`, 4 h, 30 GB, 3 CPUs per task). They can be set from the
+environment, together with `ARRAY_MAX`, the number of tasks running at once:
+
+```bash
+ARRAY_MAX=60 bash run.sh <output_dir> <config.csv> <run_name>
+JOB_TIME=24:00:00 PART_NAME=public-cpu JOB_MEM=60G bash run.sh <output_dir> <config_large_cities.csv> <run_name>
+```
+
+A few very large cities (e.g. New York, Tokyo, Seoul) take several hours: run
+them one per task with more time and memory.
 
 Inputs left in `data/inputs/tmp/` by an earlier run are reused, and those
 cities skip `get_inputs.R`. Empty that folder before a run with changed code,
