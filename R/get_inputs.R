@@ -1,61 +1,30 @@
-# # libraries ----------------------------------------------------------------
-# library(sf)
-# library(dplyr)
-# library(terra)
-# library(elevatr)
-# library(glue)
-# library(rstac)
-# library(purrr)
-# library(stringr)
-# library(DBI)
-# library(duckdb)
-# library(isocountry)
-# library(tidyr)
-# library(landscapemetrics)
-# source("/Users/fleur/Documents/Claude/Projects/Green space access/functions.R")
-
-# # Local paths --------------------------------------------------------------
-# pop_cache_base     <- "/Users/fleur/Dropbox/PhD GeoHealth - Fleur/Projects/2025-greencity_access/data/processed/WorldPop_country_cache"
-# out_base           <- "/Users/fleur/Dropbox/PhD GeoHealth - Fleur/Projects/2025-greencity_access/data/processed/AccessMod_inputs"
-# log_error_file     <- "/Users/fleur/Dropbox/PhD GeoHealth - Fleur/Projects/2025-greencity_access/data/processed/log_errors.txt"
-# no_green_space_file <- "/Users/fleur/Dropbox/PhD GeoHealth - Fleur/Projects/2025-greencity_access/data/processed/no_green_space.txt"
-
-# # Load city boundaries -----------------------------------------------------
-# cities_ucdb  <- st_read("/Users/fleur/Dropbox/PhD GeoHealth - Fleur/Projects/2025-greencity_access/data/processed/vCities/vCities_convex.gpkg")
-# countries_iso <- rast("/Users/fleur/Dropbox/PhD GeoHealth - Fleur/Projects/2025-greencity_access/data/raw/rCountry_codes/global_level0_1km_2000_2020.tif")
-
-# cities_ucdb <- st_transform(cities_ucdb, "EPSG:4326")
-# cities_ucdb <- st_transform(cities_ucdb, crs(countries_iso))
-
-# iso_tbl      <- isocountry::isocountry
-# cities_cent  <- st_point_on_surface(cities_ucdb)
-
-# cities_with_code <- tryCatch(
-#   terra::extract(countries_iso, cities_cent),
-#   error = function(e) stop(e)
-# )
-# names(cities_with_code)[2] <- "country_code"
-# cities_with_code$country_code <- cities_with_code$country_code %>%
-#   as.character() %>%
-#   str_pad(width = 3, side = "left", pad = "0")
-
-# cities_with_iso  <- left_join(cities_with_code, iso_tbl, by = "country_code")
-# cities_ucdb$iso3 <- cities_with_iso$alpha_3
-# sf::sf_use_s2(FALSE)
-# cities_ucdb <- st_make_valid(cities_ucdb)
-# sf::sf_use_s2(TRUE)
-# Debug: select city IDs to process ----------------------------------------
-# city_ids <- c(2)  # swap for a vector of IDs to test multiple cities
+# =============================================================================
+# get_inputs.R - build the AccessMod inputs for one Slurm array task
+# -----------------------------------------------------------------------------
+# Called by sh/analysis.sh inside the accessmodinputs image. For every city of
+# the task (see init.R) it writes to /inputs/<ISO3>_<ID>/:
+#   landcover_merged.tif   20 m, 3 km buffer: ESA WorldCover 2021 + Overture
+#                          roads (class 1001-1025); barriers (water, rail,
+#                          runways, military, airports) set to NA
+#   dem.tif                elevation (elevatr, z = 12), same grid
+#   pop_total.tif, pop_65plus.tif, pop_u65.tif
+#                          WorldPop 2025 100 m, mass-preserving to 20 m
+#   green_space_raster_{conservative,wide}.tif
+#   green_space_points_{conservative,wide}.shp
+#                          centres of green-space edge cells = AccessMod start
+#                          points ("facilities")
+#   city_boundary.shp      GHS-UCDB footprint, used to clip the results
+# and to /out/<ISO3>_<ID>/ the green-space summary and metrics.
+# Cities whose inputs already exist in a tmp folder are skipped.
+# =============================================================================
 
 source("/UGA/R/init.R")
 
 city_ids <- cities_chunk$ID_UC_G0
-# print(head(city_ids))
-# Debug
-# city_id <- 4491
 
 # Overture connection setup (once per run) ---------------------------------
-ovt_release <- "2026-09-23.0"  # update when a new release is available
+# Overture removes old releases from S3. The main 2026 run used 2026-09-23.0;
+# the rerun of cities with > 10 % missing population used 2026-11-18.0.
 ovt_release <- "2026-11-18.0"
 con <- dbConnect(duckdb::duckdb())
 dbExecute(con, "INSTALL spatial; LOAD spatial;")
@@ -70,10 +39,7 @@ for (city_id in city_ids) {
   t1 <- Sys.time()
   message("Processing city ID: ", city_id)
 
-  # pick city ----------------------------------------------------------------
-  # city <- cities_ucdb[as.character(cities_ucdb$ID_UC_G0) == as.character(city_id), ]
-  # Debug
-  # city <- cities[as.character(cities$ID_UC_G0) == as.character(city_id), ]
+  # City hull and local UTM zone --------------------------------------------
   city <- cities_chunk[as.character(cities_chunk$ID_UC_G0) == as.character(city_id), ]
   sf::sf_use_s2(FALSE)
   city <- st_make_valid(city)
@@ -93,7 +59,6 @@ for (city_id in city_ids) {
 
   geom     <- st_geometry(city)
   iso3     <- city$iso3
-  # iso3 <- "HKG"
   iso3_lc  <- tolower(iso3)
 
   # Footprint for clipping travel time rasters
@@ -103,15 +68,14 @@ for (city_id in city_ids) {
   sf::sf_use_s2(TRUE)
   city_footprint <- st_transform(city_footprint, utm_crs)
 
-  # out_dir    <- file.path(out_base, paste0(iso3, "_", city_id))
-  # output directory for files
+  # Output folders: AccessMod inputs (tmp) and per-city results
   out_dir <- file.path(tmp_dir, paste0(iso3, "_", city_id))
   dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
   result_dir <- file.path("/out", paste0(iso3, "_", city_id))
   dir.create(result_dir, showWarnings = FALSE, recursive = TRUE)
 
   # Check if inputs already exists in another directory (e.g. from a previous run)
-  TMP_DIR <- "/home/users/t/timoner/UGA/data/inputs/tmp"
+  TMP_DIR <- "/UGA/data/inputs/tmp"   # = $RUN_DIR/data/inputs/tmp (bound in analysis.sh)
   all_inputs <- check_inputs_exist(iso_id = paste0(iso3, "_", city_id), tmp_dir = TMP_DIR)
   if (all_inputs != "") {
     message("Inputs already exist for city ID: ", city_id, " in directory: ", all_inputs)
@@ -196,10 +160,33 @@ for (city_id in city_ids) {
   has_age65      <- all(file.exists(age65_paths))
   cache_complete <- has_total && has_age65
 
+  # Manual-download fallback for countries the WorldPop STAC API does not serve
+  # (e.g. Kosovo, XKX). Put the WorldPop files, with their original names, in
+  # data/inputs/worldpop_manual/<iso3 lower case>/:
+  #   <iso3>_pop_2025_CN_100m_R2025A_v1.tif
+  #   <iso3>_agesex_structures_2025_CN_100m_R2025A_v1/<iso3>_t_<65..90>_2025_CN_100m_R2025A_v1.tif
+  age_codes_65pl <- c("65", "70", "75", "80", "85", "90")
+  manual_dir     <- file.path("/UGA/data/inputs/worldpop_manual", iso3_lc)
+  manual_total   <- file.path(manual_dir, paste0(iso3_lc, "_pop_", pop_year, "_CN_100m_R2025A_v1.tif"))
+  manual_age65   <- file.path(manual_dir,
+    paste0(iso3_lc, "_agesex_structures_", pop_year, "_CN_100m_R2025A_v1"),
+    paste0(iso3_lc, "_t_", age_codes_65pl, "_", pop_year, "_CN_100m_R2025A_v1.tif"))
+  has_manual     <- file.exists(manual_total) && all(file.exists(manual_age65))
+
   if (cache_complete) {
     message("Using cached WorldPop rasters in: ", pop_cache_dir)
     r_total        <- rast(total_path)
     r_65pl_list_full <- lapply(age65_paths, rast)
+  } else if (has_manual) {
+    message("Using manually downloaded WorldPop rasters for ISO3=", iso3, " from: ", manual_dir)
+    dir.create(pop_cache_dir, recursive = TRUE, showWarnings = FALSE)
+    r_total <- rast(manual_total)
+    writeRaster(r_total, total_path, overwrite = TRUE)
+    r_65pl_list_full <- lapply(seq_along(manual_age65), function(k) {
+      r_k <- rast(manual_age65[k])
+      writeRaster(r_k, age65_paths[k], overwrite = TRUE)
+      r_k
+    })
   } else {
     message("Downloading WorldPop rasters for ISO3=", iso3, " to: ", pop_cache_dir)
     dir.create(pop_cache_dir, recursive = TRUE, showWarnings = FALSE)
@@ -256,7 +243,6 @@ for (city_id in city_ids) {
     }
     writeRaster(r_total, total_path, overwrite = TRUE)
 
-    age_codes_65pl <- c("65","70","75","80","85","90")
     pattern_65pl   <- paste0("_t_(", paste(age_codes_65pl, collapse = "|"), ")_", pop_year, "_")
 
     age65_candidates <- catalog |>
@@ -325,20 +311,6 @@ for (city_id in city_ids) {
   message("Downloading Overture data for roads, green spaces, and barriers...")
 
   # Green space polygons ----------------------------------------------------
-  # message("Downloading Overture data for green spaces...") (OLD ONE)
-  # green_raw <- ovt_read_bbox(con, bb,
-  #   theme   = "base",
-  #   type    = "land_use",
-  #   where   = "
-  #     subtype IN (
-  #       'park', 'recreation', 'recreation_ground',
-  #       'nature_reserve', 'forest', 'grass', 'village_green',
-  #       'wood', 'grassland', 'meadow', 'garden', 'allotment',
-  #       'cemetery', 'scrub', 'shrubbery', 'heath', 'wetland'
-  #     )
-  #   ",
-  #   release = ovt_release
-  # )
   # Battiston & Schifanella (2024) Supplementary Table 1 identifies public
   # green space via three OSM tag categories: Parks (leisure=park/garden,
   # landuse=recreation_ground/village_green), Forests (landuse=forest,
@@ -400,7 +372,6 @@ for (city_id in city_ids) {
     } else {
       greenspace <- NULL
     }
-    # greenspace <- st_collection_extract(greenspace, "POLYGON", warn = FALSE)
     if (!is.null(greenspace)) {
       greenspace <- filter_access_public(greenspace)
     } else {
@@ -467,14 +438,9 @@ for (city_id in city_ids) {
   if (!is.null(greenspace_wide) && nrow(greenspace_wide) == 0) greenspace_wide <- NULL
   if (!is.null(greenspace_cons) && nrow(greenspace_cons) == 0) greenspace_cons <- NULL
 
-  # Green space summary CSV: n and area (km2) by subtype x class x surface,
-  # for wide, conservative and wide-only. One row per unique combination - no
-  # pre-aggregated totals baked in, group_by/summarise whatever slice you need
-  # downstream (e.g. by scope alone, or scope + subtype). REPLACES the old
-  # "Type summary CSV" block (which grouped the same way but only counted n,
-  # no area). Requires `city_utm` (the city polygon reprojected to UTM -
-  # already computed earlier in your script for other rasters) and the
-  # summarise_greenspace_tags() helper from section 6 below.
+  # Green space summary CSV: number and area (km2) of polygons by
+  # subtype x class x surface, for wide, conservative and wide-only
+  # (summarise_greenspace_tags() in functions.R).
   city_area_km2 <- as.numeric(st_area(city_utm)) / 1e6
   greenspace_summary <- summarise_greenspace_tags(
     gs_classified, city_area_km2, city_id, iso3
@@ -485,92 +451,6 @@ for (city_id in city_ids) {
       row.names = FALSE)
     message("Saved green space summary (wide/conservative/wide-only, by subtype/class/surface) for city ID ", city_id)
   }
-  # OLD ONE
-  # # Split into two green space definitions ------------------------------------
-  # gs_out <- if (!is.null(greenspace)) greenspace |> select(where(\(x) !is.list(x))) else NULL
-
-  # # Wide definition: Battiston & Schifanella (2024) Supplementary Table 1
-  # #   Parks:   park, garden, recreation_ground, village_green
-  # #   Forests: forest, wood
-  # #   Grass:   grass, meadow, grassland, scrub (shrubbery)
-  # greenspace_wide <- if (!is.null(gs_out) && nrow(gs_out) > 0) {
-  #   gs_out |> filter(subtype %in% c(
-  #     "park", "garden", "recreation_ground", "village_green",
-  #     "forest", "wood",
-  #     "grass", "meadow", "grassland", "scrub", "shrubbery"
-  #   ))
-  # } else {
-  #   NULL
-  # }
-
-  # # Conservative definition: class-based + surface filter
-  # greenspace_cons <- if (!is.null(gs_out) && nrow(gs_out) > 0) {
-  #   gs_out |>
-  #     filter(
-  #       if ("class" %in% names(gs_out)) {
-  #         class   %in% c("park", "recreation_ground", "dog_park", "playground") |
-  #         subtype %in% c("park", "village_green")
-  #       } else {
-  #         subtype %in% c("park", "recreation", "recreation_ground", "village_green")
-  #       }
-  #     ) |>
-  #     filter(
-  #       if ("surface" %in% names(gs_out)) {
-  #         is.na(surface) | !surface %in% c("sand", "asphalt", "paved", "concrete", "paving_stones", "cobblestone")
-  #       } else {
-  #         TRUE
-  #       }
-  #     )
-  # } else {
-  #   NULL
-  # }
-
-  # if (!is.null(greenspace_wide) && nrow(greenspace_wide) == 0) greenspace_wide <- NULL
-  # if (!is.null(greenspace_cons) && nrow(greenspace_cons) == 0) greenspace_cons <- NULL
-
-  # # Type summary CSV (all polygons, labelled by definition) -------------------
-  # if (!is.null(gs_out) && nrow(gs_out) > 0) {
-  #   has_class   <- "class"   %in% names(gs_out)
-  #   has_surface <- "surface" %in% names(gs_out)
-
-  #   gs_type_summary <- gs_out |>
-  #     st_drop_geometry() |>
-  #     mutate(
-  #       in_wide = subtype %in% c(
-  #         "park", "garden", "recreation_ground", "village_green",
-  #         "forest", "wood", "grass", "meadow", "grassland", "scrub", "shrubbery"
-  #       ),
-  #       in_cons_class = if (has_class)
-  #         .data$class   %in% c("park", "recreation_ground", "dog_park", "playground") |
-  #         subtype %in% c("park", "village_green")
-  #       else
-  #         subtype %in% c("park", "recreation", "recreation_ground", "village_green"),
-  #       in_cons_surf = if (has_surface)
-  #         is.na(.data$surface) | !.data$surface %in%
-  #           c("sand", "asphalt", "paved", "concrete", "paving_stones", "cobblestone")
-  #       else
-  #         TRUE,
-  #       in_cons = in_cons_class & in_cons_surf,
-  #       definition = dplyr::case_when(
-  #         in_cons & in_wide ~ "both",
-  #         in_cons           ~ "conservative_only",
-  #         in_wide           ~ "wide_only",
-  #         TRUE              ~ "none"
-  #       ),
-  #       class_col   = if (has_class)   .data$class   else NA_character_,
-  #       surface_col = if (has_surface) .data$surface else NA_character_
-  #     ) |>
-  #     group_by(subtype, class_col, surface_col, definition) |>
-  #     summarise(n = n(), .groups = "drop") |>
-  #     rename(class = class_col, surface = surface_col) |>
-  #     arrange(definition, subtype, class, surface)
-
-  #   write.csv(gs_type_summary,
-  #     file.path(result_dir, glue("{city_id}_{iso3}_greenspace_type_summary.csv")),
-  #     row.names = FALSE)
-  #   message("Saved green space type summary for city ID ", city_id)
-  # }
-
   # Rasterize green spaces -> full polygon raster (conservative def)
   message("Rasterizing green spaces...")
   if (is.null(greenspace_cons)) {
@@ -601,16 +481,10 @@ for (city_id in city_ids) {
     green_r0_wide_city_bin <- crop(green_r0_wide_bin, wc_city_utm)
   }
 
-  # green_r0_wide <- wc_buf_utm; values(green_r0_wide) <- NA
-  # if (!is.null(greenspace_wide)) {
-  #   greens_wide_v <- vect(greenspace_wide)
-  #   green_r0_wide <- rasterize(greens_wide_v, wc_buf_utm, field = 1, background = NA)
-  #   writeRaster(green_r0_wide, file.path(out_dir, "green_space_raster_wide.tif"), overwrite = TRUE)
-  # }
-
-  # Boundary cell centroids at 20 m (AccessMod targets)
-  # boundaries() with type="inner" returns only cells at the outer edge of each green patch
-  # as.points() returns their centroids
+  # Boundary cell centroids at 20 m = AccessMod start points ("facilities")
+  # boundaries() flags the edge cells of each green patch; we keep the ones
+  # inside the patch and take their centres. Green cells themselves get travel
+  # time 0 later in accessmod.R.
   message("Extracting green space boundary cell centroids...")
 
   green_pts      <- st_as_sf(st_sfc(), crs = utm_crs)
@@ -808,21 +682,15 @@ for (city_id in city_ids) {
   if (!is.null(air_lines)   && nrow(air_lines)   > 0) lst <- c(lst, list(air_lines_rast))
   if (!is.null(water_poly)  && nrow(water_poly)  > 0) lst <- c(lst, list(water_poly_rast))
 
-# Old code (removed; see below)
-  # if (length(lst) == 0) {
-  #   barrier_class <- wc_buf_utm; values(barrier_class) <- 0
-  # } else if (length(lst) == 1) {
-  #   barrier_class <- lst[[1]]
-  # } else {
-  #   barrier_class <- terra::app(do.call(c, lst), max, na.rm = TRUE)
-  # }
-
   # Merge landcover (WorldCover base + barriers + roads) -----------------------
-  # Bridges: roads crossing water remain passable because road pixels fill barrier
-  # NA holes at true crossing locations. roads alongside water don't create fake
-  # crossings because touches=TRUE is not used — only cells the road centre line
-  # passes through get road values. Residual artefacts are an accepted limitation
-  # of 20m raster-based routing at global scale.
+  # Order matters:
+  #   1. WorldCover; barrier cells (water lines/polygons, rail, runways) -> NA
+  #   2. WorldCover water (class 80) -> NA
+  #   3. roads fill only NA cells (cover): a road crossing a barrier makes it
+  #      passable (= bridge); elsewhere the WorldCover class is kept
+  #   4. airports and military polygons -> NA on top of everything (roads too)
+  # NA cells are impassable in AccessMod. Every remaining class must have a
+  # speed in data/inputs/scenarios/*.csv.
   message("Merging landcover and barriers...")
   roads_rast <- if (!is.null(roads) && nrow(roads) > 0) {
     rasterize(roads, wc_buf_utm, "class", background = NA, touches = TRUE)
@@ -830,14 +698,6 @@ for (city_id in city_ids) {
     r <- wc_buf_utm; values(r) <- NA; r
   }
 
-# Old code
-  # landcover_barrier <- terra::cover(barrier_class, wc_buf_utm)
-  # landcover_barrier[landcover_barrier == 1]  <- NA
-  # landcover_barrier[landcover_barrier == 80] <- NA
-  # landcover_merged <- terra::cover(landcover_barrier, roads_rast)
-  # # landcover_merged <- terra::cover(roads_rast, landcover_barrier)
-
-# Being replaced by
   if (length(lst) == 0) {
     # No barriers in Overture: use WorldCover as is
     landcover_barrier <- wc_buf_utm
@@ -884,5 +744,4 @@ for (city_id in city_ids) {
   gc()
 }
 
-# dbDisconnect(con, shutdown = TRUE)
 dbDisconnect(con)
