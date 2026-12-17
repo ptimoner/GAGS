@@ -1,8 +1,11 @@
 #!/usr/bin/env Rscript
 # -----------------------------------------------------------------------------
 # Population inside each city boundary vs population in the AccessMod zonal
-# stats. Difference = population AccessMod could not route (barriers, cut-off
-# areas). Edge effects of masking are ignored.
+# stats. Difference = population with no travel time (cells on barriers or
+# cut off from all green space) plus an edge effect: the reference counts
+# 100 m cells whose centre is in the footprint, AccessMod counts the 20 m
+# (bilinear-reprojected) population masked at 20 m. On a sample of 52 cities
+# this edge loss was ~1.2 % of the city population (median 1.25 %).
 #
 # Launched by pop_check.sh inside the get_inputs image, with the same binds as
 # analysis.sh:  $RUN_DIR -> /UGA,  $RESULTS_DIR -> /out

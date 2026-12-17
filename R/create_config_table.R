@@ -1,3 +1,12 @@
+# =============================================================================
+# create_config_table.R - split the cities into Slurm array tasks
+# Input : data/inputs/cities_iso.gpkg (from bind_cities_isocode.R)
+# Output: data/inputs/cities_iso_task.gpkg (adds task_id). run.sh needs it
+#         next to its config CSV (ID_UC_G0, iso3, task_id).
+# =============================================================================
+
+library(sf)
+
 cities_hulls <- st_read("/UGA/data/inputs/cities_iso.gpkg")
 # Number of cities per task
 cities_per_task <- 10

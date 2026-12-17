@@ -1,3 +1,5 @@
+# Timezone fix for the HPC container: AccessMod calls reset_tz(); here it
+# falls back to Europe/Zurich when /etc/timezone is missing (sourced by accessmod.R).
 reset_tz <- function(default_tz = "Europe/Zurich") {
   # Try to read /etc/timezone
   tz <- tryCatch({

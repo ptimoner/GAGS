@@ -1,3 +1,15 @@
+# =============================================================================
+# bind_cities_isocode.R - add an ISO3 country code to every city hull
+# Input : data/inputs/cities.gpkg (city hulls, GHS-UCDB R2024A attributes)
+#         data/inputs/global_level0_1km_2000_2020.tif (country raster)
+# Output: data/inputs/cities_iso.gpkg (ID_UC_G0, iso3)
+# The ISO3 code is taken at a point on the city surface; missing codes are
+# filled per GHS country name, and countries with several codes are forced to
+# one (iso_fix). Note: Hong Kong cities get CHN, but WorldPop's CHN raster does
+# not cover Hong Kong: run them with iso3 = HKG.
+# Run once, before create_config_table.R, inside the accessmodinputs image.
+# =============================================================================
+
 # libraries ----------------------------------------------------------------
 library(sf)
 library(dplyr)
@@ -63,7 +75,6 @@ for (r in na_rows) {
   } else {
     message("Filling missing ISO3 for country: ", country, " with ISO3: ", iso3_vals)
     # only one value → fill in all rows with this country and NA iso3
-    # st_write(cities_hulls[cities_hulls$GC_CNT_GAD_2025 == country & is.na(cities_hulls$iso3),], "/batch/common_inputs/debug_missing_iso.gpkg", append = FALSE)
     cities_hulls$iso3[cities_hulls$GC_CNT_GAD_2025 == country & is.na(cities_hulls$iso3)] <- iso3_vals
   }
 }
