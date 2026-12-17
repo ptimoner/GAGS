@@ -26,6 +26,7 @@ R/functions.R               helpers (Overture queries, filters, population, metr
 R/accessmod.R               travel time + population per minute, per city
 R/modified_amFunctions.R    AccessMod functions adapted to the HPC
 R/reset_tz.R                timezone fix for the HPC container
+R/make_remaining_config.R   run status and config for the cities left (run manually)
 config.json                 AccessMod analysis settings
 Dockerfile                  R environment of the input-preparation image
 data/inputs/
@@ -118,7 +119,24 @@ Slurm settings (partition, time, memory, CPUs) are at the top of `run.sh`
    result clipped to the GHS-UCDB footprint; population per minute computed.
    The temporary inputs are deleted afterwards.
 
-Cities whose results already exist are skipped, so a run can be resubmitted.
+### Finishing a run
+
+Some tasks may fail or time out. Before resubmitting, check the run and build a
+config with the cities that are left:
+
+```bash
+apptainer exec -B $PWD images/accessmodinputs.sif Rscript R/make_remaining_config.R \
+  <output_dir>/<run_name> data/inputs/cities_iso_task.csv <cities_per_task> [max_cities]
+bash run.sh <output_dir> data/inputs/remaining_cities.csv <run_name>
+```
+
+The script classifies every city as `complete`, `no_green_space` or `missing`
+(written to `<run_name>/city_status.csv`), prints a summary, and writes
+`data/inputs/remaining_cities.csv` with the missing cities regrouped into
+tasks of `cities_per_task` cities (optionally only the first `max_cities`).
+Resubmit with the same `run_name` so the results end up in the same folder.
+Resubmitting the full config instead would rebuild the inputs of cities that
+are already done.
 
 ### Speed scenarios
 
