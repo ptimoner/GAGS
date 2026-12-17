@@ -88,47 +88,40 @@ for (i in seq_along(input_dirs)) {
       if (dir.exists(input_dir)) {
         unlink(input_dir, recursive = TRUE)
       }
-      message(msg)
-      write(msg, file = log_error_file, append = TRUE)
+      log_city(log_error_file, basename(input_dir), "accessmod", msg)
       next
     }
   }
   if (!file.exists(merged_land_cover_path)) {
     msg <- sprintf("Merged land cover file not found for input directory %s, skipping...", input_dir)
-    message(msg)
-    write(msg, file = log_error_file, append = TRUE)
+    log_city(log_error_file, basename(input_dir), "accessmod", msg)
     next
   }
   if (!file.exists(pop_65plus_path)) {
     msg <- sprintf("Population 65+ file not found for input directory %s, skipping...", input_dir)
-    message(msg)
-    write(msg, file = log_error_file, append = TRUE)
+    log_city(log_error_file, basename(input_dir), "accessmod", msg)
     next
   }
   if (!file.exists(pop_u65_path)) {
     msg <- sprintf("Population under 65 file not found for input directory %s, skipping...", input_dir)
-    message(msg)
-    write(msg, file = log_error_file, append = TRUE)
+    log_city(log_error_file, basename(input_dir), "accessmod", msg)
     next
   }
   if (!file.exists(green_space_points_conservative_path) && !file.exists(green_space_points_wide_path)) {
     msg <- sprintf("Green space points file not found for input directory %s, skipping...", input_dir)
-    message(msg)
-    write(msg, file = log_error_file, append = TRUE)
+    log_city(log_error_file, basename(input_dir), "accessmod", msg)
     next
   }
 
   if (!file.exists(green_space_raster_conservative_path) && !file.exists(green_space_raster_wide_path)) {
     msg <- sprintf("Green space raster file not found for input directory %s, skipping...", input_dir)
-    message(msg)
-    write(msg, file = log_error_file, append = TRUE)
+    log_city(log_error_file, basename(input_dir), "accessmod", msg)
     next
   }
 
   if (!file.exists(city_boundary_path)) {
     msg <- sprintf("City boundary file not found for input directory %s, skipping...", input_dir)
-    message(msg)
-    write(msg, file = log_error_file, append = TRUE)
+    log_city(log_error_file, basename(input_dir), "accessmod", msg)
     next
   }
 
@@ -143,37 +136,18 @@ for (i in seq_along(input_dirs)) {
   if (!dir.exists(result_dir_conservative)) {
     dir.create(result_dir_conservative, showWarnings = FALSE, recursive = TRUE)
   }
-  outputs_files <- list(travel_time_65plus_normal = file.path(result_dir_conservative, "travel_time_65plus_normal.tif"),
-                      travel_time_65plus_lower = file.path(result_dir_conservative, "travel_time_65plus_lower.tif"),
-                      travel_time_65plus_upper = file.path(result_dir_conservative, "travel_time_65plus_upper.tif"),
-                      travel_time_u65_normal = file.path(result_dir_conservative, "travel_time_under65_normal.tif"),
-                      travel_time_u65_lower = file.path(result_dir_conservative, "travel_time_under65_lower.tif"),
-                      travel_time_u65_upper = file.path(result_dir_conservative, "travel_time_under65_upper.tif"),
-                      stats_65plus_normal = file.path(result_dir_conservative, "stats_65plus_normal.csv"),
-                      stats_65plus_lower = file.path(result_dir_conservative, "stats_65plus_lower.csv"),
-                      stats_65plus_upper = file.path(result_dir_conservative, "stats_65plus_upper.csv"),
-                      stats_under65_normal = file.path(result_dir_conservative, "stats_under65_normal.csv"),
-                      stats_under65_lower = file.path(result_dir_conservative, "stats_under65_lower.csv"),
-                      stats_under65_upper = file.path(result_dir_conservative, "stats_under65_upper.csv"),
-                      greenspace_city_metrics = file.path(result_dir_conservative, "greenspace_city_metrics.csv"))
-  # Check which files exist
-  exists_vec_cons <- all(file.exists(unlist(outputs_files)))
-
-  # Check wide
-  outputs_files <- list(travel_time_65plus_normal = file.path(result_dir_wide, "travel_time_65plus_normal.tif"),
-                      travel_time_65plus_lower = file.path(result_dir_wide, "travel_time_65plus_lower.tif"),
-                      travel_time_65plus_upper = file.path(result_dir_wide, "travel_time_65plus_upper.tif"),
-                      travel_time_u65_normal = file.path(result_dir_wide, "travel_time_under65_normal.tif"),
-                      travel_time_u65_lower = file.path(result_dir_wide, "travel_time_under65_lower.tif"),
-                      travel_time_u65_upper = file.path(result_dir_wide, "travel_time_under65_upper.tif"),
-                      stats_65plus_normal = file.path(result_dir_wide, "stats_65plus_normal.csv"),
-                      stats_65plus_lower = file.path(result_dir_wide, "stats_65plus_lower.csv"),
-                      stats_65plus_upper = file.path(result_dir_wide, "stats_65plus_upper.csv"),
-                      stats_under65_normal = file.path(result_dir_wide, "stats_under65_normal.csv"),
-                      stats_under65_lower = file.path(result_dir_wide, "stats_under65_lower.csv"),
-                      stats_under65_upper = file.path(result_dir_wide, "stats_under65_upper.csv"),
-                      greenspace_city_metrics = file.path(result_dir_wide, "greenspace_city_metrics.csv"))
-  exists_vec_wide <- all(file.exists(unlist(outputs_files)))
+  # Skip the city if every definition that has start points already has its
+  # 6 travel-time rasters, 6 stats files and its green-space metrics
+  scenario_names <- gsub("travel_scenario_pop_|\\.csv$", "", list.files("/UGA/data/inputs/scenarios"))
+  def_done <- function(points_path, dir, def) {
+    if (!file.exists(points_path)) return(TRUE)
+    all(file.exists(c(file.path(dir, paste0("travel_time_", scenario_names, ".tif")),
+                      file.path(dir, paste0("stats_", scenario_names, ".csv")),
+                      file.path(dir, paste0("greenspace_city_metrics_", def, ".csv")),
+                      file.path(dir, "pop_breakdown.csv"))))
+  }
+  exists_vec_cons <- def_done(green_space_points_conservative_path, result_dir_conservative, "conservative")
+  exists_vec_wide <- def_done(green_space_points_wide_path, result_dir_wide, "wide")
 
   if (all(c(exists_vec_cons, exists_vec_wide))) {
     message("All output files already exist for input directory: ", input_dir, ", skipping...")
@@ -324,6 +298,7 @@ for (i in seq_along(input_dirs)) {
       result_dir_def <- result_dir_wide
     }
     message("Result directory for green space definition ", green_space_def, ": ", result_dir_def)
+    pop_breakdown <- NULL
     for (j in seq_along(travel_scenarios_path)) {
       t1 <- Sys.time()
       travel_scenario <- read.csv(file.path("/UGA/data/inputs/scenarios", travel_scenarios_path[j]))
@@ -401,16 +376,45 @@ for (i in seq_along(input_dirs)) {
             paste0(pop_layer, "_clip__pr"),
             "rTravelTime_clip__pr"
           )
+
+          # Population breakdown inside the footprint (same 20 m population
+          # and mask as the stats, so the three parts add up to the total):
+          #   reached     a travel time (green cells included, time 0)
+          #   on_barrier  no travel time, impassable cell (NA land cover:
+          #               water, rail, runways, military, airports)
+          #   cut_off     no travel time on a passable cell (no green space
+          #               reachable from there)
+          P  <- paste0(pop_layer, "_clip__pr")
+          nr <- "if(isnull(rTravelTime_clip__pr), 1, if(rTravelTime_clip__pr < 0, 1, 0))"
+          breakdown_maps <- c(
+            reached    = paste0("if(", nr, " == 0, ", P, ", null())"),
+            on_barrier = paste0("if(", nr, " == 1 && isnull(rLandCoverMerged__pr), ", P, ", null())"),
+            cut_off    = paste0("if(", nr, " == 1 && !isnull(rLandCoverMerged__pr), ", P, ", null())")
+          )
+          pop_sum <- function(map) {
+            out <- execGRASS("r.univar", map = map, flags = c("g"), intern = TRUE)
+            v <- as.numeric(sub("^sum=", "", grep("^sum=", out, value = TRUE)))
+            if (length(v) == 0 || is.na(v)) 0 else v
+          }
+          breakdown <- c(total = pop_sum(P))
+          for (b in names(breakdown_maps)) {
+            execGRASS("r.mapcalc", flags = "overwrite",
+                      expression = paste0("tmpPopPart = ", breakdown_maps[[b]]))
+            breakdown[[b]] <- pop_sum("tmpPopPart")
+          }
         }
       )
+      pop_breakdown <- rbind(pop_breakdown, data.frame(
+        scenario = scenario_name, pop_total = breakdown[["total"]],
+        pop_reached = breakdown[["reached"]], pop_on_barrier = breakdown[["on_barrier"]],
+        pop_cut_off = breakdown[["cut_off"]]))
 
       # Save stats to results directory
       city_id <- gsub("^[A-z]+\\_", "", basename(input_dir))
       iso_code <- toupper(substr(basename(input_dir), 1, 3))
       if (nrow(pop_vs_time) == 0) {
         msg <- sprintf("No pop_vs_time data for scenario %s, skipping stats export for city_id: %s and iso_code: %s...", scenario_name, city_id, iso_code)
-        message(msg)
-        write(msg, file = log_error_file, append = TRUE)
+        log_city(log_error_file, basename(input_dir), "accessmod", msg)
         # Create an empty stats file to keep the same structure in results, with city_id and iso_code but no stats
         pop_vs_time <- data.frame(city_id = character(1), iso_code = character(1), stringsAsFactors = FALSE)
         pop_vs_time$city_id <- city_id
@@ -426,6 +430,13 @@ for (i in seq_along(input_dirs)) {
       write.csv(pop_vs_time, pop_vs_time_output_path, row.names = FALSE)
       t2 <- Sys.time()
       message("Scenario ", scenario_name, " - ", green_space_def, " completed in ", round(difftime(t2, t1, units = "mins"), 2), " minutes.")
+    }
+    # One row per scenario (age group x speed level); written last, so its
+    # presence means the definition is complete
+    if (!is.null(pop_breakdown)) {
+      pop_breakdown <- cbind(city_id = gsub("^[A-z]+\\_", "", basename(input_dir)),
+                             iso_code = toupper(substr(basename(input_dir), 1, 3)), pop_breakdown)
+      write.csv(pop_breakdown, file.path(result_dir_def, "pop_breakdown.csv"), row.names = FALSE)
     }
   }
   unlink(input_dir, recursive = TRUE)

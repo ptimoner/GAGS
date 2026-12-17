@@ -16,9 +16,11 @@
 #
 # Status of each city:
 #   complete        every green-space definition with green space (metrics file
-#                   written by get_inputs.R) has its 6 travel-time rasters and
-#                   6 stats files
+#                   written by get_inputs.R) has its 6 travel-time rasters,
+#                   6 stats files and pop_breakdown.csv
 #   no_green_space  listed in <results_dir>/no_green_space.txt and no results
+#                   (cities whose downloads or queries failed are written to
+#                   log_errors.txt instead and count as missing)
 #   missing         anything else (not started, failed, or partial)
 #
 # Writes <results_dir>/city_status.csv (one row per city) and out.csv (missing
@@ -50,15 +52,17 @@ definition_status <- function(city_dir, def) {
   d <- file.path(city_dir, def)
   if (!file.exists(file.path(d, paste0("greenspace_city_metrics_", def, ".csv")))) return("none")
   needed <- c(file.path(d, paste0("travel_time_", scenarios, ".tif")),
-              file.path(d, paste0("stats_", scenarios, ".csv")))
+              file.path(d, paste0("stats_", scenarios, ".csv")),
+              file.path(d, "pop_breakdown.csv"))
   if (all(file.exists(needed))) "complete" else "partial"
 }
 
 # Cities reported without green space (file is appended to on every run)
 ngs_file <- file.path(results_dir, "no_green_space.txt")
-ngs_ids <- if (file.exists(ngs_file)) {
-  unique(as.numeric(sub(".*: *", "", readLines(ngs_file, warn = FALSE))))
-} else numeric(0)
+ngs_keys <- if (file.exists(ngs_file)) {
+  l <- readLines(ngs_file, warn = FALSE)
+  unique(regmatches(l, regexpr("[A-Z]{3}_[0-9]+", l)))
+} else character(0)
 
 status <- data.frame(city_key = config$city_key, ID_UC_G0 = config$ID_UC_G0,
                      iso3 = config$iso3, conservative = NA_character_,
@@ -73,7 +77,7 @@ for (i in seq_len(nrow(status))) {
   defs <- c(cons, wide)
   status$status[i] <- if (any(defs == "complete") && !any(defs == "partial")) {
     "complete"
-  } else if (status$ID_UC_G0[i] %in% ngs_ids && all(defs == "none")) {
+  } else if (status$city_key[i] %in% ngs_keys && all(defs == "none")) {
     "no_green_space"
   } else {
     "missing"
@@ -97,6 +101,7 @@ if (nrow(miss) > 0) {
 
 # New config for the missing cities -------------------------------------------
 if (nrow(miss) == 0) {
+  if (file.exists(out_csv)) file.remove(out_csv)   # no stale config left behind
   cat("\nNothing left to run.\n")
 } else {
   if (max_cities > 0 && nrow(miss) > max_cities) miss <- miss[seq_len(max_cities), ]

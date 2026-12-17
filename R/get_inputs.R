@@ -15,7 +15,15 @@
 #                          points ("facilities")
 #   city_boundary.shp      GHS-UCDB footprint, used to clip the results
 # and to /out/<ISO3>_<ID>/ the green-space summary and metrics.
-# Cities whose inputs already exist in a tmp folder are skipped.
+# Cities whose inputs already exist in a tmp folder are skipped: empty
+# data/inputs/tmp/ before a run with changed code or data.
+#
+# Logs (results folder, appended by all tasks, see log_city() in functions.R):
+#   log_errors.txt      a download or query failed: the city is skipped, its
+#                       result and input folders are removed, so it shows as
+#                       "missing" in make_remaining_config.R and can be rerun
+#   no_green_space.txt  every query worked but the city has no green space
+#                       (>= 0.5 ha) of either definition: nothing to compute
 # =============================================================================
 
 source("/UGA/R/init.R")
@@ -23,8 +31,8 @@ source("/UGA/R/init.R")
 city_ids <- cities_chunk$ID_UC_G0
 
 # Overture connection setup (once per run) ---------------------------------
-# Overture removes old releases from S3. The main 2026 run used 2026-09-23.0;
-# the rerun of cities with > 10 % missing population used 2026-11-18.0.
+# Overture removes old releases from S3 after a few months: record the release
+# used with the results. All cities of a run must use the same release.
 ovt_release <- "2026-11-18.0"
 con <- dbConnect(duckdb::duckdb())
 dbExecute(con, "INSTALL spatial; LOAD spatial;")
@@ -34,10 +42,34 @@ dbExecute(con, "SET enable_http_metadata_cache=true;")
 dbExecute(con, "SET enable_object_cache=true;")
 dbExecute(con, "SET threads=4;")  # adjust to your actual core count
 
+# Columns needed by the filters (see ovt_read_bbox() in functions.R)
+GREEN_COLS <- "id, subtype, class, surface, source_tags, sources, bbox"
+WATER_COLS <- "id, subtype, class, is_intermittent, source_tags, sources, bbox"
+
+# Overture query for the current city (uses `bb`). A failure is stored in
+# `ovt_error` instead of returning NULL as if there were no features; once a
+# query has failed the next ones are not sent. The loop checks `ovt_error`
+# and skips the city.
+ovt_get <- function(...) {
+  if (!is.null(ovt_error)) return(NULL)
+  args <- list(...)
+  tryCatch(ovt_read_bbox(con, bb, release = ovt_release, ...), error = function(e) {
+    ovt_error <<- paste0("Overture ", args$theme, "/", args$type, ": ", conditionMessage(e))
+    NULL
+  })
+}
+
+# Skip the current city: log it and remove its result and input folders
+skip_city <- function(file, step, msg) {
+  log_city(file, city_key, step, msg)
+  unlink(result_dir, recursive = TRUE)
+  unlink(out_dir, recursive = TRUE)
+}
 
 for (city_id in city_ids) {
   t1 <- Sys.time()
   message("Processing city ID: ", city_id)
+  ovt_error <- NULL
 
   # City hull and local UTM zone --------------------------------------------
   city <- cities_chunk[as.character(cities_chunk$ID_UC_G0) == as.character(city_id), ]
@@ -60,6 +92,7 @@ for (city_id in city_ids) {
   geom     <- st_geometry(city)
   iso3     <- city$iso3
   iso3_lc  <- tolower(iso3)
+  city_key <- paste0(iso3, "_", city_id)
 
   # Footprint for clipping travel time rasters
   city_footprint <- footprint[footprint$ID_UC_G0 == city_id, ]
@@ -69,35 +102,28 @@ for (city_id in city_ids) {
   city_footprint <- st_transform(city_footprint, utm_crs)
 
   # Output folders: AccessMod inputs (tmp) and per-city results
-  out_dir <- file.path(tmp_dir, paste0(iso3, "_", city_id))
+  # (the empty input folder is needed even when inputs are reused: accessmod.R
+  # finds the city through it and then looks up the existing inputs)
+  out_dir <- file.path(tmp_dir, city_key)
   dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
-  result_dir <- file.path("/out", paste0(iso3, "_", city_id))
-  dir.create(result_dir, showWarnings = FALSE, recursive = TRUE)
+  result_dir <- file.path("/out", city_key)
 
   # Check if inputs already exists in another directory (e.g. from a previous run)
   TMP_DIR <- "/UGA/data/inputs/tmp"   # = $RUN_DIR/data/inputs/tmp (bound in analysis.sh)
-  all_inputs <- check_inputs_exist(iso_id = paste0(iso3, "_", city_id), tmp_dir = TMP_DIR)
+  all_inputs <- check_inputs_exist(iso_id = city_key, tmp_dir = TMP_DIR)
   if (all_inputs != "") {
     message("Inputs already exist for city ID: ", city_id, " in directory: ", all_inputs)
     next
   }
+  dir.create(result_dir, showWarnings = FALSE, recursive = TRUE)
 
   message("Downloading Land Cover data...")
   # Process the landcover data -----------------------------------------------
   s3_url_prefix <- "https://esa-worldcover.s3.eu-central-1.amazonaws.com"
   grid_url      <- paste0(s3_url_prefix, "/esa_worldcover_grid.geojson")
-  grid <- tryCatch(
-    st_read(grid_url, quiet = TRUE),
-    error = function(e) {
-      message("Failed to download ESA WorldCover grid: ", e$message)
-      return(NULL)
-    }
-  )
-
-  if (is.null(grid)) {
-    msg <- glue("Failed to download ESA WorldCover for city ID: {city_id}")
-    write(msg, file = log_error_file, append = TRUE)
-    message(msg); next
+  grid <- tryCatch(st_read(grid_url, quiet = TRUE), error = function(e) conditionMessage(e))
+  if (is.character(grid)) {
+    skip_city(log_error_file, "worldcover", paste("tile grid download failed:", grid)); next
   }
 
   # Use buffered city extent for WorldCover download (edge-effect prevention)
@@ -122,9 +148,7 @@ for (city_id in city_ids) {
   })
   cropped_list <- Filter(Negate(is.null), cropped_list)
   if (length(cropped_list) == 0) {
-    msg <- glue("No ESA WorldCover tiles for city ID: {city_id}")
-    write(msg, file = log_error_file, append = TRUE)
-    message(msg); next
+    skip_city(log_error_file, "worldcover", "no tile could be read"); next
   }
 
   wc_city     <- if (length(cropped_list) == 1) cropped_list[[1]] else do.call(mosaic, cropped_list)
@@ -135,12 +159,10 @@ for (city_id in city_ids) {
   message("Downloading DEM data...")
   dem_r <- tryCatch(
     get_elev_raster(locations = city_buf_wgs84, z = 12, clip = "locations"),
-    error = function(e) { message("Failed to download DEM: ", e$message); NULL }
+    error = function(e) conditionMessage(e)
   )
-  if (is.null(dem_r)) {
-    msg <- glue("Failed to download DEM for city ID: {city_id}")
-    write(msg, file = log_error_file, append = TRUE)
-    message(msg); next
+  if (is.character(dem_r)) {
+    skip_city(log_error_file, "dem", paste("download failed:", dem_r)); next
   }
   dem_wgs <- rast(dem_r)
   dem_utm <- project(dem_wgs, wc_buf_utm, method = "bilinear")
@@ -156,10 +178,6 @@ for (city_id in city_ids) {
   total_path    <- file.path(pop_cache_dir, "pop_total.tif")
   age65_paths   <- file.path(pop_cache_dir, paste0("pop_age_", c("65","70","75","80","85","90"), ".tif"))
 
-  has_total      <- file.exists(total_path)
-  has_age65      <- all(file.exists(age65_paths))
-  cache_complete <- has_total && has_age65
-
   # Manual-download fallback for countries the WorldPop STAC API does not serve
   # (e.g. Kosovo, XKX). Put the WorldPop files, with their original names, in
   # data/inputs/worldpop_manual/<iso3 lower case>/:
@@ -171,108 +189,21 @@ for (city_id in city_ids) {
   manual_age65   <- file.path(manual_dir,
     paste0(iso3_lc, "_agesex_structures_", pop_year, "_CN_100m_R2025A_v1"),
     paste0(iso3_lc, "_t_", age_codes_65pl, "_", pop_year, "_CN_100m_R2025A_v1.tif"))
-  has_manual     <- file.exists(manual_total) && all(file.exists(manual_age65))
 
-  if (cache_complete) {
-    message("Using cached WorldPop rasters in: ", pop_cache_dir)
-    r_total        <- rast(total_path)
-    r_65pl_list_full <- lapply(age65_paths, rast)
-  } else if (has_manual) {
-    message("Using manually downloaded WorldPop rasters for ISO3=", iso3, " from: ", manual_dir)
-    dir.create(pop_cache_dir, recursive = TRUE, showWarnings = FALSE)
-    r_total <- rast(manual_total)
-    writeRaster(r_total, total_path, overwrite = TRUE)
-    r_65pl_list_full <- lapply(seq_along(manual_age65), function(k) {
-      r_k <- rast(manual_age65[k])
-      writeRaster(r_k, age65_paths[k], overwrite = TRUE)
-      r_k
-    })
-  } else {
-    message("Downloading WorldPop rasters for ISO3=", iso3, " to: ", pop_cache_dir)
-    dir.create(pop_cache_dir, recursive = TRUE, showWarnings = FALSE)
-
-    stac_url    <- "https://api.stac.worldpop.org/"
-    stac_client <- stac(stac_url)
-
-    res <- tryCatch(
-      stac_client |> stac_search(collections = iso3, limit = 500) |> get_request(),
-      error = function(e) NULL
-    )
-
-    features <- res$features
-    if (length(features) == 0) {
-      msg <- glue("No STAC items found for {iso3}")
-      write(msg, file = log_error_file, append = TRUE)
-      message(msg); next
-    }
-
-    items <- tibble(
-      item_id    = map_chr(features, ~ .x$id),
-      title      = map_chr(features, ~ .x$properties$title %||% NA_character_),
-      year       = map_int(features, ~ .x$properties$year %||% NA_integer_),
-      project    = map_chr(features, ~ .x$properties$project %||% NA_character_),
-      resolution = map_chr(features, ~ .x$properties$resolution %||% NA_character_)
-    )
-
-    assets <- map2_df(features, seq_along(features), function(f, i) {
-      a <- f$assets
-      if (is.null(a) || length(a) == 0) return(NULL)
-      tibble(
-        item_id     = features[[i]]$id,
-        asset_name  = names(a),
-        asset_title = map_chr(a, ~ .x$title %||% NA_character_),
-        href        = map_chr(a, ~ .x$href  %||% NA_character_)
-      )
-    }) |> filter(!is.na(href))
-
-    catalog <- assets |> left_join(items, by = "item_id")
-
-    total_candidates <- catalog |>
-      filter(year == pop_year, project == pop_project, resolution == pop_res, str_detect(href, "\\.tif$"))
-    if (nrow(total_candidates) == 0) {
-      msg <- glue("No WorldPop total raster for {iso3} in {pop_year}")
-      write(msg, file = log_error_file, append = TRUE)
-      message(msg); next
-    }
-
-    r_total <- tryCatch(rast(total_candidates$href[1]), error = function(e) NULL)
-    if (is.null(r_total)) {
-      msg <- glue("Failed to download WorldPop total raster for city ID: {city_id}")
-      write(msg, file = log_error_file, append = TRUE)
-      message(msg); next
-    }
-    writeRaster(r_total, total_path, overwrite = TRUE)
-
-    pattern_65pl   <- paste0("_t_(", paste(age_codes_65pl, collapse = "|"), ")_", pop_year, "_")
-
-    age65_candidates <- catalog |>
-      filter(year == pop_year, resolution == pop_res,
-             str_detect(href, "\\.tif$"), str_detect(href, pattern_65pl)) |>
-      mutate(age_code = str_match(href, "_t_([0-9]{2})_")[, 2]) |>
-      filter(age_code %in% age_codes_65pl) |>
-      group_by(age_code) |> slice(1) |> ungroup() |>
-      arrange(factor(age_code, levels = age_codes_65pl))
-
-    if (nrow(age65_candidates) == 0) {
-      msg <- glue("No 65+ age rasters found for {iso3} in {pop_year}")
-      write(msg, file = log_error_file, append = TRUE)
-      message(msg); next
-    }
-
-    r_65pl_list_full <- vector("list", nrow(age65_candidates))
-    for (k in seq_along(age65_candidates$href)) {
-      age_code <- age65_candidates$age_code[k]
-      out_k    <- file.path(pop_cache_dir, paste0("pop_age_", age_code, ".tif"))
-      r_k      <- tryCatch(rast(age65_candidates$href[k]), error = function(e) NULL)
-      if (is.null(r_k)) {
-        msg <- glue("Failed to download age raster {age_code} for city ID: {city_id}")
-        write(msg, file = log_error_file, append = TRUE)
-        message(msg); next
-      }
-      writeRaster(r_k, out_k, overwrite = TRUE)
-      r_65pl_list_full[[k]] <- r_k
+  # Country cache: downloaded once per country (see worldpop_fill_cache())
+  if (!all(file.exists(c(total_path, age65_paths)))) {
+    pop_err <- tryCatch({
+      worldpop_fill_cache(iso3, pop_cache_dir, total_path, age65_paths, age_codes_65pl,
+                          pop_year, pop_project, pop_res, manual_total, manual_age65)
+      ""
+    }, error = function(e) conditionMessage(e))
+    if (nzchar(pop_err)) {
+      skip_city(log_error_file, "worldpop", pop_err); next
     }
   }
+  message("Using cached WorldPop rasters in: ", pop_cache_dir)
+  r_total          <- rast(total_path)
+  r_65pl_list_full <- lapply(age65_paths, rast)
 
   r_total_city <- mask(crop(r_total, city), city)
   r_65pl_list  <- lapply(r_65pl_list_full, function(r) crop(r, city))
@@ -322,7 +253,7 @@ for (city_id in city_ids) {
   # OSM-tag-equivalent value is in `class` (e.g. subtype="forest", class="wood").
   # Both queries are required - `land_use` alone silently misses Forests/Grass.
   message("Downloading Overture data for green spaces (parks)...")
-  green_use_raw <- ovt_read_bbox(con, bb,
+  green_use_raw <- ovt_get(
     theme   = "base",
     type    = "land_use",
     where   = "
@@ -331,21 +262,15 @@ for (city_id in city_ids) {
         'nature_reserve', 'village_green', 'garden', 'allotment', 'cemetery'
       )
     ",
-    release = ovt_release,
-    log_file = log_error_file,
-    greenspace = TRUE,
-    city_id = city_id
+    select_cols = GREEN_COLS
   )
 
   message("Downloading Overture data for green spaces (forest/grass)...")
-  green_land_raw <- ovt_read_bbox(con, bb,
+  green_land_raw <- ovt_get(
     theme   = "base",
     type    = "land",
     where   = "subtype IN ('forest', 'grass', 'shrub')",
-    release = ovt_release,
-    log_file = log_error_file,
-    greenspace = TRUE,
-    city_id = city_id
+    select_cols = GREEN_COLS
   )
   if (!is.null(green_land_raw)) {
     # `class` carries the OSM-tag-equivalent value here (wood, forest, grass,
@@ -355,6 +280,11 @@ for (city_id in city_ids) {
     # Values outside Battiston's table (heath, tundra, fell, wetland, ...)
     # simply won't match the `in_wide` subtype list further down.
     green_land_raw <- green_land_raw |> mutate(subtype = class, class = NA_character_)
+  }
+
+  if (!is.null(ovt_error)) {
+    sf::sf_use_s2(TRUE)
+    skip_city(log_error_file, "overture", ovt_error); next
   }
 
   green_raw <- dplyr::bind_rows(green_use_raw, green_land_raw)
@@ -375,10 +305,8 @@ for (city_id in city_ids) {
     if (!is.null(greenspace)) {
       greenspace <- filter_access_public(greenspace)
     } else {
-      msg <- glue("No green space with correct geometries for city ID (step2: no polygons): {city_id}")
-      write(msg, file = no_green_space_file, append = TRUE)
-      unlink(result_dir, recursive = TRUE)
-      message(msg); next
+      sf::sf_use_s2(TRUE)
+      skip_city(no_green_space_file, "no_polygons", "green-space features found but none is a polygon in the city"); next
     }
 
     if (!is.null(greenspace) && nrow(greenspace) > 0) {
@@ -391,11 +319,8 @@ for (city_id in city_ids) {
       }
     }
   } else {
-    msg <- glue("No green space data for city ID (NULL): {city_id}")
-    write(msg, file = no_green_space_file, append = TRUE)
-    unlink(result_dir, recursive = TRUE)
-    message(msg)
-    next
+    sf::sf_use_s2(TRUE)
+    skip_city(no_green_space_file, "none_found", "no green-space feature in the Overture queries"); next
   }
 
   # Classify green spaces by definition ----------------------------------------
@@ -441,9 +366,17 @@ for (city_id in city_ids) {
   # Green space summary CSV: number and area (km2) of polygons by
   # subtype x class x surface, for wide, conservative and wide-only
   # (summarise_greenspace_tags() in functions.R).
+  # Areas inside the city hull only (the polygons were clipped to the 3 km
+  # buffer), so that pct_city_area is relative to the same area.
   city_area_km2 <- as.numeric(st_area(city_utm)) / 1e6
+  gs_in_city <- NULL
+  if (!is.null(gs_classified)) {
+    gs_in_city <- suppressWarnings(st_intersection(gs_classified, st_geometry(city_utm)))
+    gs_in_city$area_m2 <- as.numeric(st_area(gs_in_city))
+    gs_in_city <- gs_in_city[gs_in_city$area_m2 > 0, ]
+  }
   greenspace_summary <- summarise_greenspace_tags(
-    gs_classified, city_area_km2, city_id, iso3
+    gs_in_city, city_area_km2, city_id, iso3
   )
   if (!is.null(greenspace_summary)) {
     write.csv(greenspace_summary,
@@ -507,10 +440,9 @@ for (city_id in city_ids) {
   }
 
   if (nrow(green_pts) == 0 & nrow(green_pts_wide) == 0) {
-    msg <- glue("No green space data for city ID (after filtering): {city_id}")
-    write(msg, file = no_green_space_file, append = TRUE)
-    unlink(result_dir, recursive = TRUE)
-    message(msg); next
+    sf::sf_use_s2(TRUE)
+    skip_city(no_green_space_file, "none_after_filtering",
+              "no green space >= 0.5 ha of either definition (after access, area and class filters)"); next
   }
 
   message("Calculating green space metrics...")
@@ -530,7 +462,7 @@ for (city_id in city_ids) {
 
   # Roads -------------------------------------------------------------------
   message("Downloading Overture data for roads...")
-  roads_raw <- ovt_read_bbox(con, bb,
+  roads_raw <- ovt_get(
     theme   = "transportation",
     type    = "segment",
     where   = "
@@ -541,8 +473,7 @@ for (city_id in city_ids) {
         'track', 'road', 'footway', 'bridleway', 'steps', 'path',
         'cycleway', 'living_street'
       )
-    ",
-    release = ovt_release
+    "
   )
   roads_raw <- prep_sf(roads_raw, utm_crs, "LINESTRING")
 
@@ -588,10 +519,10 @@ for (city_id in city_ids) {
 
   # Waterways (lines)
   message("Downloading Overture data for waterways...")
-  water_lines_raw <- ovt_read_bbox(con, bb,
+  water_lines_raw <- ovt_get(
     theme = "base", type = "water",
     where = "subtype IN ('river', 'canal', 'stream')",
-    release = ovt_release
+    select_cols = WATER_COLS
   )
   water_lines <- tryCatch(prep_sf(water_lines_raw, utm_crs, "LINESTRING"), error = function(e) NULL)
   if (!is.null(water_lines)) {
@@ -599,9 +530,9 @@ for (city_id in city_ids) {
   }
 
   # Water bodies (polygons)
-  water_poly_raw <- ovt_read_bbox(con, bb,
+  water_poly_raw <- ovt_get(
     theme = "base", type = "water",
-    release = ovt_release
+    select_cols = WATER_COLS
   )
   water_poly <- tryCatch(prep_sf(water_poly_raw, utm_crs, "POLYGON"), error = function(e) NULL)
   if (!is.null(water_poly)) {
@@ -610,36 +541,42 @@ for (city_id in city_ids) {
 
   # Railways (lines)
   message("Downloading Overture data for railways...")
-  rail_raw <- ovt_read_bbox(con, bb,
+  # Overture rail classes are gauges/types (standard_gauge, subway, tram, ...);
+  # tunnels and bridges are flags (rail_flags), possibly on part of a segment
+  # only: those stretches are cut out (rail_keep_parts() in functions.R).
+  # All other rail, including abandoned, disused or under construction, is a
+  # barrier.
+  rail_raw <- ovt_get(
     theme   = "transportation", type = "segment",
     where   = "subtype = 'rail' OR class IN ('rail', 'light_rail', 'subway', 'tram', 'narrow_gauge', 'monorail')",
-    release = ovt_release
+    select_cols = paste("id, subtype, class, sources, bbox,", RAIL_CUT_SQL)
   )
   rail_lines <- tryCatch(prep_sf(rail_raw, utm_crs, "LINESTRING"), error = function(e) NULL)
-  if (!is.null(rail_lines) && "class" %in% names(rail_lines)) {
-    rail_lines <- rail_lines %>% filter(!class %in% c("abandoned", "construction", "disused", "proposed"))
-    if (nrow(rail_lines) == 0) rail_lines <- NULL
-  }
+  rail_lines <- rail_keep_parts(rail_lines)
 
   # Airport lines (runway / taxiway)
-  air_lines_raw <- ovt_read_bbox(con, bb,
+  air_lines_raw <- ovt_get(
     theme = "transportation", type = "segment",
-    where = "class IN ('runway', 'taxiway')",
-    release = ovt_release
+    where = "class IN ('runway', 'taxiway')"
   )
   air_lines <- tryCatch(prep_sf(air_lines_raw, utm_crs, "LINESTRING"), error = function(e) NULL)
 
   # Military polygons
-  mil_raw   <- ovt_read_bbox(con, bb, theme = "base", type = "land_use",
-    where = "subtype = 'military'", release = ovt_release)
+  mil_raw   <- ovt_get(theme = "base", type = "land_use",
+    where = "subtype = 'military'")
   mil_mpoly <- tryCatch(prep_sf(mil_raw, utm_crs, "POLYGON"), error = function(e) NULL)
 
   # Airport polygons
-  air_poly_raw <- ovt_read_bbox(con, bb, theme = "base", type = "land_use",
-    where = "subtype IN ('aerodrome', 'airport', 'apron')", release = ovt_release)
+  air_poly_raw <- ovt_get(theme = "base", type = "land_use",
+    where = "subtype IN ('aerodrome', 'airport', 'apron')")
   air_poly  <- tryCatch(prep_sf(air_poly_raw, utm_crs, "POLYGON"), error = function(e) NULL)
 
   sf::sf_use_s2(TRUE)
+
+  # A failed road or barrier query would give wrong travel times: skip
+  if (!is.null(ovt_error)) {
+    skip_city(log_error_file, "overture", ovt_error); next
+  }
 
   # Rasterize barriers ------------------------------------------------------
   message("Rasterizing barriers...")
@@ -686,8 +623,8 @@ for (city_id in city_ids) {
   # Order matters:
   #   1. WorldCover; barrier cells (water lines/polygons, rail, runways) -> NA
   #   2. WorldCover water (class 80) -> NA
-  #   3. roads fill only NA cells (cover): a road crossing a barrier makes it
-  #      passable (= bridge); elsewhere the WorldCover class is kept
+  #   3. roads on top (classes 1001-1025): road speed wherever there is a
+  #      road, and a road crossing a barrier makes it passable (= bridge)
   #   4. airports and military polygons -> NA on top of everything (roads too)
   # NA cells are impassable in AccessMod. Every remaining class must have a
   # speed in data/inputs/scenarios/*.csv.
@@ -708,7 +645,7 @@ for (city_id in city_ids) {
     landcover_barrier[landcover_barrier == 1] <- NA                # barriers -> NA
   }
   landcover_barrier[landcover_barrier == 80] <- NA                 # WorldCover water -> NA
-  landcover_merged <- terra::cover(landcover_barrier, roads_rast)
+  landcover_merged <- terra::cover(roads_rast, landcover_barrier)   # roads on top
 
   airmil_top <- terra::merge(air_rast, mil_rast)
   lc_base    <- terra::cover(airmil_top, landcover_merged)

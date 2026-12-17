@@ -74,3 +74,9 @@ minutes=$(( (elapsed % 3600) / 60 ))
 seconds=$(( elapsed % 60 ))
 
 echo "Time spent: ${hours}h ${minutes}m ${seconds}s"
+
+# Clean up: the GRASS database of this task, and the task's tmp input folder
+# if accessmod.R processed (and deleted) every city in it. City folders left
+# there (AccessMod failed) are reused by the next run of the same cities.
+rm -rf "$TEMP_DIR"
+rmdir "$TMP_DIR" 2>/dev/null

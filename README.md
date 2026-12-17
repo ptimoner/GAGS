@@ -56,9 +56,11 @@ grouped 10 per task (`task_id`).
 | Population | WorldPop 2025, 100 m, total and age 65+ (STAC API) | population per age group |
 | Green spaces, roads, water, rail, runways, military, airports | Overture Maps (OSM-sourced features only), release `2026-11-18.0` | green spaces and barriers |
 
-Overture removes old releases from S3: set `ovt_release` in `R/get_inputs.R`
-to a current release. The original 2026 run used `2026-09-23.0`; the rerun of
-the cities with more than 10 % missing population used `2026-11-18.0`.
+Overture removes old releases from S3 after a few months, so the exact data
+cannot always be downloaded again. If `2026-11-18.0` is gone, set `ovt_release`
+in `R/get_inputs.R` to a current release; all cities of one run must use the
+same release. The WorldPop files used are written to the Slurm logs when a
+country is downloaded.
 
 ---
 
@@ -98,25 +100,35 @@ bash run.sh <output_dir> data/inputs/cities_iso_task.csv [run_name]
 Slurm settings (partition, time, memory, CPUs) are at the top of `run.sh`
 (default: `shared-cpu`, 4 h, 30 GB, 3 CPUs per task of 10 cities).
 
+Inputs left in `data/inputs/tmp/` by an earlier run are reused, and those
+cities skip `get_inputs.R`. Empty that folder before a run with changed code,
+Overture release or data; `run.sh` prints how many old input folders it finds.
+
 ### What one array task does (`sh/analysis.sh`)
 
 1. **`R/get_inputs.R`** – for each city of the task, in a temporary folder
    under `data/inputs/tmp/`:
    * 3 km buffer around the city hull, local UTM zone, 20 m grid;
    * **landcover**: WorldCover; water lines, water polygons, rail and runways
-     set to NA (impassable); WorldCover water (class 80) set to NA; roads
-     (classes 1001–1025) fill the NA cells they cross, so a road over a river
-     is a bridge; airports and military areas set to NA on top of everything;
+     set to NA (impassable), except water features tagged intermittent,
+     seasonal, tunnel/culvert or fountain, and rail stretches flagged as
+     tunnel or bridge; WorldCover
+     water (class 80) set to NA; roads (classes 1001–1025) on top, so a road
+     over a river is a bridge; airports and military areas set to NA on top
+     of everything;
    * **population**: WorldPop 100 m, reprojected to 20 m keeping the totals,
      split into 65+ and under 65; cached per country in `data/inputs/pop_cache/`;
-   * **green spaces**: Overture polygons ≥ 0.5 ha with public access, rasterized
-     at 20 m for each definition; the centres of their edge cells are the
-     AccessMod start points;
+   * **green spaces**: Overture polygons ≥ 0.5 ha, without an OSM `access` tag
+     of `private`, `no`, `customers` or `agricultural`; the conservative
+     definition also excludes paved and sand surfaces; rasterized at 20 m for
+     each definition; the centres of their edge cells are the AccessMod start
+     points;
    * green-space summary and landscape metrics written to the results.
 2. **`R/accessmod.R`** – for each city, definition and speed scenario:
    anisotropic walking travel time (knight move, slope from the DEM, settings
    in `config.json`) from the green-space edge points; green cells set to 0;
-   result clipped to the GHS-UCDB footprint; population per minute computed.
+   result clipped to the GHS-UCDB footprint; population per minute computed,
+   and the population split into reached / on a barrier / cut off.
    The temporary inputs are deleted afterwards.
 
 ### Finishing a run
@@ -158,26 +170,42 @@ a class without speed is impassable.
       travel_time_<group>_<level>.tif       minutes to the nearest green space (footprint only)
       stats_<group>_<level>.csv             population per minute: zone (min), sum, cumSum
       greenspace_city_metrics_<definition>.csv
+      pop_breakdown.csv                     per scenario: pop_total, pop_reached, pop_on_barrier, pop_cut_off
   log_errors.txt, log_errors_accessmod.txt, no_green_space.txt
   slurm_reports/
 ```
 
 A definition folder without results means the city has no green space of that
-definition. `no_green_space.txt` is appended to on every run; read it for the
-current run only.
+definition.
+
+The three logs are appended to by every task and every resubmission, one line
+per event: `time | ISO3_ID | step | message`.
+
+* `log_errors.txt` – a download or query failed (`worldcover`, `dem`,
+  `worldpop`, `overture`). The city is skipped and its folders removed, so it
+  counts as `missing` in `make_remaining_config.R` and is rerun.
+* `no_green_space.txt` – all queries worked but the city has no green space:
+  `none_found`, `no_polygons` or `none_after_filtering` (nothing ≥ 0.5 ha of
+  either definition). Nothing to compute for these cities.
+* `log_errors_accessmod.txt` – missing input files or empty statistics in
+  `accessmod.R`.
 
 ---
 
 ## Known limitations
 
-* **Population without travel time (~3 % overall).** People on cells treated
-  as impassable (water, rail, military areas) or cut off from all green space
-  are not counted in the stats. About 1 point of this comes from the edge of
-  the footprint (100 m population vs 20 m mask). In ~0.5 % of cities more than
-  half of the population is missing, mostly because the green space lies
-  across a river or lake without a mapped bridge, or inside a military area.
+* **Population without travel time.** People on cells treated as impassable
+  (water, rail, military areas: `pop_on_barrier`) or cut off from all green
+  space (`pop_cut_off`) are not counted in the stats; `pop_breakdown.csv`
+  gives both. The three parts add up to `pop_total`, the 20 m population
+  inside the footprint. This total is about 1 % lower than WorldPop summed
+  over the footprint at 100 m (cell centres vs 20 m mask at the edge).
 * **Barrier rules.** Every river, canal and stream line is impassable unless a
-  mapped road crosses it; dense canal networks can isolate parts of a city.
+  mapped road crosses it or it is tagged intermittent, seasonal or culverted;
+  dense canal networks can isolate parts of a city.
+* **Access is taken from OSM tags.** Green spaces are removed only when tagged
+  as restricted; private or gated green space without such a tag is counted
+  as accessible.
 * **Military areas and airports** override green space and roads.
 
 ---

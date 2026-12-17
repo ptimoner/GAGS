@@ -6,10 +6,23 @@
 #   filter_intermittent_seasonal()  drop intermittent/seasonal water features
 #   summarise_greenspace_tags()     green-space summary table per city
 #   ovt_s3(), ovt_read_bbox()       query Overture (OSM-sourced) by bbox
+#   worldpop_fill_cache()           download a country's WorldPop rasters once
+#   rail_keep_parts()               drop rail tunnel and bridge stretches
 #   make_mass_preserving_100m()     reproject population keeping totals
 #   check_inputs_exist()            find complete inputs from a previous run
 #   greenspace_metrics()            landscape metrics of green space per city
+#   log_city()                      append one line to a run log
 # =============================================================================
+
+# Run logs (log_errors.txt, no_green_space.txt, log_errors_accessmod.txt in
+# the results folder) are shared by all array tasks and only appended to.
+# One line per event:  <time> | <ISO3>_<ID> | <step> | <message>
+log_city <- function(file, city_key, step, msg) {
+  line <- paste(format(Sys.time(), "%Y-%m-%d %H:%M:%S"), city_key, step,
+                gsub("[\r\n]+", " ", msg), sep = " | ")
+  write(line, file = file, append = TRUE)
+  message(line)
+}
 
 # Geometry normalisation + reproject — for features only used as rasters.
 # Clipping is done implicitly by rasterizing on the buffered landcover grid.
@@ -156,6 +169,11 @@ filter_intermittent_seasonal <- function(x) {
 # (e.g. natural-cover rows from Overture's `land` type never carry a
 # meaningful `class` after harmonisation - see section 4 of the green space
 # download).
+# Areas are those inside the city hull (get_inputs.R clips the polygons to the
+# hull before calling this), so pct_city_area is relative to the same area.
+# Overture polygons can overlap (e.g. a park and the grass inside it, from the
+# land_use and land queries), so rows of one scope must not be summed to get
+# a total green-space share: use greenspace_city_metrics_<def>.csv (pland).
 summarise_greenspace_tags <- function(gs_classified, city_area_km2, city_id, iso3) {
   if (is.null(gs_classified) || nrow(gs_classified) == 0) return(NULL)
 
@@ -201,10 +219,15 @@ ovt_s3 <- function(theme, type, release) {
 # con     : active DuckDB connection (with spatial + httpfs loaded)
 # bb      : sf bbox for the city (WGS 84)
 # release : Overture release string, e.g. "2026-06-17.0"
+# select_cols: attribute columns to return. The filters need more than the
+#   default: green spaces need `surface` and `source_tags` (OSM access tag),
+#   water needs `is_intermittent` and `source_tags` (seasonal, tunnel, ...).
+#   A filter whose column is missing silently keeps every feature.
 # Geometry is read with ST_AsWKB() to avoid a "reading wkb type 0" error.
-# Errors in green-space queries are written to log_file (see get_inputs.R).
+# A failed query (network, S3, release removed) stops with an error: the
+# caller decides what to do (get_inputs.R skips the city and logs it).
 ovt_read_bbox <- function(con, bb, theme, type, where = "TRUE", release,
-                          select_cols = "id, subtype, class, sources, bbox", log_file = NULL, greenspace = FALSE, city_id = NULL) {
+                          select_cols = "id, subtype, class, sources, bbox") {
   path <- ovt_s3(theme, type, release)
   sql <- glue::glue("
     SELECT {select_cols}, ST_AsWKB(geometry) AS geometry
@@ -219,22 +242,161 @@ ovt_read_bbox <- function(con, bb, theme, type, where = "TRUE", release,
       AND regexp_matches(cast(sources AS VARCHAR), '(?i)openstreetmap|osm')
       AND ({where})
   ")
-  x <- tryCatch(DBI::dbGetQuery(con, sql), error = function(e) {
-    if (greenspace) {
-      writeLines(paste0("Overture query failed for greenspace (city_id: ", city_id, "): ", e$message), con = log_file)
-      message("Overture query failed for greenspace (city_id: ", city_id, "): ", e$message)
-      NULL
-    } else {
-      message("Overture query failed: ", e$message)
-      NULL
-    }
-  })
-  if (is.null(x) || nrow(x) == 0) return(NULL)
+  x <- DBI::dbGetQuery(con, sql)
+  if (nrow(x) == 0) return(NULL)
   geom_col <- intersect(c("geometry", "geom"), names(x))[1]
   if (is.na(geom_col)) { message("No geometry column returned."); return(NULL) }
   geom_sf <- sf::st_as_sfc(x[[geom_col]], EWKB = TRUE, crs = 4326)
   x[[geom_col]] <- NULL
   sf::st_sf(x, geometry = geom_sf, crs = 4326)
+}
+
+# Fill the WorldPop cache of one country: total population and the six 65+
+# age rasters (65, 70, ..., 90), 100 m, from the WorldPop STAC API or, for
+# countries the API does not serve (e.g. Kosovo), from manual_total /
+# manual_age65 if those files exist.
+# Several array tasks can reach the same country at once. The first one
+# creates <cache>.lock (dir.create is atomic) and downloads; the others wait
+# until the files are there. Files are written under a temporary name and then
+# renamed, so a waiting task never reads a half-written raster. On any
+# problem it stops with an error and leaves no lock behind. A lock left by a
+# killed task is removed by run.sh at the next submission.
+worldpop_fill_cache <- function(iso3, pop_cache_dir, total_path, age65_paths,
+                                age_codes, pop_year, pop_project, pop_res,
+                                manual_total, manual_age65, wait_min = 90) {
+  complete <- function() all(file.exists(c(total_path, age65_paths)))
+  lock_dir <- paste0(pop_cache_dir, ".lock")
+  dir.create(dirname(lock_dir), recursive = TRUE, showWarnings = FALSE)
+
+  if (!dir.create(lock_dir, showWarnings = FALSE)) {
+    message("WorldPop cache for ", iso3, " is being filled by another task, waiting...")
+    t0 <- Sys.time()
+    while (!complete()) {
+      if (!dir.exists(lock_dir) && !complete())
+        stop("the task filling the WorldPop cache of ", iso3, " failed")
+      if (difftime(Sys.time(), t0, units = "mins") > wait_min)
+        stop("timeout (", wait_min, " min) waiting for the WorldPop cache of ", iso3)
+      Sys.sleep(20)
+    }
+    return(invisible(TRUE))
+  }
+  on.exit(unlink(lock_dir, recursive = TRUE), add = TRUE)
+  if (complete()) return(invisible(TRUE))   # filled just before we got the lock
+  dir.create(pop_cache_dir, recursive = TRUE, showWarnings = FALSE)
+
+  save_raster <- function(src, dst) {
+    tmp <- sub("\\.tif$", ".part.tif", dst)
+    writeRaster(rast(src), tmp, overwrite = TRUE)
+    if (!file.rename(tmp, dst)) stop("could not write ", dst)
+  }
+
+  if (file.exists(manual_total) && all(file.exists(manual_age65))) {
+    message("Using manually downloaded WorldPop rasters for ", iso3)
+    save_raster(manual_total, total_path)
+    for (k in seq_along(age65_paths)) save_raster(manual_age65[k], age65_paths[k])
+    return(invisible(TRUE))
+  }
+
+  message("Downloading WorldPop rasters for ", iso3, " to: ", pop_cache_dir)
+  res <- stac("https://api.stac.worldpop.org/") |>
+    stac_search(collections = iso3, limit = 500) |>
+    get_request()
+  features <- res$features
+  if (length(features) == 0) stop("no WorldPop STAC items for ", iso3)
+
+  items <- tibble(
+    item_id    = map_chr(features, ~ .x$id),
+    year       = map_int(features, ~ .x$properties$year %||% NA_integer_),
+    project    = map_chr(features, ~ .x$properties$project %||% NA_character_),
+    resolution = map_chr(features, ~ .x$properties$resolution %||% NA_character_)
+  )
+  assets <- map_df(features, function(f) {
+    if (length(f$assets) == 0) return(NULL)
+    tibble(item_id = f$id, href = map_chr(f$assets, ~ .x$href %||% NA_character_))
+  }) |> filter(!is.na(href))
+  catalog <- assets |> left_join(items, by = "item_id")
+
+  total_href <- catalog |>
+    filter(year == pop_year, project == pop_project, resolution == pop_res,
+           str_detect(href, "\\.tif$")) |>
+    pull(href)
+  if (length(total_href) == 0) stop("no WorldPop total raster for ", iso3, " in ", pop_year)
+
+  pattern_65pl <- paste0("_t_(", paste(age_codes, collapse = "|"), ")_", pop_year, "_")
+  age_hrefs <- catalog |>
+    filter(year == pop_year, resolution == pop_res,
+           str_detect(href, "\\.tif$"), str_detect(href, pattern_65pl)) |>
+    mutate(age_code = str_match(href, "_t_([0-9]{2})_")[, 2]) |>
+    group_by(age_code) |> slice(1) |> ungroup()
+  missing_ages <- setdiff(age_codes, age_hrefs$age_code)
+  if (length(missing_ages) > 0)
+    stop("no WorldPop age raster(s) ", paste(missing_ages, collapse = ", "), " for ", iso3)
+
+  message("WorldPop total: ", total_href[1])
+  save_raster(total_href[1], total_path)
+  for (k in seq_along(age_codes)) {
+    href <- age_hrefs$href[age_hrefs$age_code == age_codes[k]]
+    message("WorldPop age ", age_codes[k], ": ", href)
+    save_raster(href, age65_paths[k])
+  }
+  invisible(TRUE)
+}
+
+# Rail segments: parts that are not barriers ---------------------------------
+# Overture gives rail flags per stretch of a segment (`between` = fractions of
+# its length, NULL = whole segment). Stretches flagged as tunnel or bridge are
+# not barriers (abandoned, disused and under construction rail still are).
+# RAIL_CUT_SQL
+# returns them as text, e.g. "[[0.0, 1.0]]", "[[0.8, 1.0]]" or "[]".
+RAIL_CUT_FLAGS <- c("is_tunnel", "is_bridge")
+RAIL_CUT_SQL <- paste0(
+  "CAST(list_transform(list_filter(rail_flags, f -> list_has_any(f.values, ['",
+  paste(RAIL_CUT_FLAGS, collapse = "','"),
+  "'])), f -> coalesce(f.between, [0.0, 1.0])) AS VARCHAR) AS rail_cut")
+
+# Keep the parts of each line outside the stretches in `rail_cut` (projected
+# lines, e.g. UTM). Fractions are applied to the projected length, which is
+# close enough at segment scale. Lines with no stretch are kept whole;
+# multi-part lines are kept whole.
+rail_keep_parts <- function(x) {
+  if (is.null(x) || nrow(x) == 0 || !"rail_cut" %in% names(x)) return(x)
+  num_re <- "[-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?"
+  sub_line <- function(m, a, b) {           # m: coordinates, a/b: fractions
+    d <- c(0, cumsum(sqrt(rowSums(diff(m)^2)))); L <- d[length(d)]
+    at <- function(t) {
+      t <- t * L; i <- max(which(d <= t))
+      if (i == nrow(m) || d[i + 1] == d[i]) return(m[i, ])
+      m[i, ] + (m[i + 1, ] - m[i, ]) * (t - d[i]) / (d[i + 1] - d[i])
+    }
+    inner <- m[d > a * L & d < b * L, , drop = FALSE]
+    st_linestring(rbind(at(a), inner, at(b)))
+  }
+  geoms <- st_geometry(x); out_geom <- list(); out_idx <- integer(0)
+  for (i in seq_len(nrow(x))) {
+    s <- x$rail_cut[i]
+    v <- if (is.na(s)) numeric(0) else as.numeric(regmatches(s, gregexpr(num_re, s))[[1]])
+    g <- geoms[[i]]
+    if (length(v) < 2 || !inherits(g, "LINESTRING")) {
+      out_geom <- c(out_geom, list(g)); out_idx <- c(out_idx, i); next
+    }
+    cut <- matrix(pmin(pmax(v, 0), 1), ncol = 2, byrow = TRUE)
+    cut <- cut[order(cut[, 1]), , drop = FALSE]
+    keep_from <- 0
+    for (k in seq_len(nrow(cut))) {         # complement of the cut stretches
+      if (cut[k, 1] - keep_from > 1e-6) {
+        out_geom <- c(out_geom, list(sub_line(unclass(g), keep_from, cut[k, 1])))
+        out_idx <- c(out_idx, i)
+      }
+      keep_from <- max(keep_from, cut[k, 2])
+    }
+    if (1 - keep_from > 1e-6) {
+      out_geom <- c(out_geom, list(sub_line(unclass(g), keep_from, 1)))
+      out_idx <- c(out_idx, i)
+    }
+  }
+  if (length(out_idx) == 0) return(NULL)
+  st_sf(st_drop_geometry(x)[out_idx, , drop = FALSE],
+        geometry = st_sfc(out_geom, crs = st_crs(x)))
 }
 
 make_mass_preserving_100m <- function(r_counts_wgs, template_100m) {

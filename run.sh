@@ -35,7 +35,8 @@ if [ ! -f "$CONFIG_FILE" ]; then
 fi
 
 # City hulls with iso3 and task_id: cities_iso_task.gpkg next to the config
-# (made by R/create_config_table.R)
+# (data/inputs/cities_iso_task.gpkg; R/make_remaining_config.R writes its
+# config in the same folder)
 DIR_CONFIG=$(dirname "$CONFIG_FILE")
 GPK_FILE="$DIR_CONFIG/cities_iso_task.gpkg"
 
@@ -91,8 +92,10 @@ SLURM_DIR="$RESULTS_DIR/slurm_reports"
 mkdir -p "$SLURM_DIR"
 
 
-# Remove ISO folder that contains .lock folders; means that
-# The population is not complete
+# A <cache>.lock folder left in the WorldPop cache by a killed task means
+# the country's files may be incomplete: remove that country's cache so it is
+# downloaded again (see worldpop_fill_cache() in R/functions.R).
+# Do not submit a new run while another run is still downloading.
 POP_CACHE_BASE="$RUN_DIR/data/inputs/pop_cache"
 # Only proceed if the main pop cache folder exists
 if [ -d "$POP_CACHE_BASE" ]; then
@@ -119,6 +122,12 @@ fi
 # Parent folder of the per-task tmp input folders (see sh/analysis.sh)
 MAIN_TMP_DIR="$RUN_DIR/data/inputs/tmp/"
 mkdir -p "$MAIN_TMP_DIR"
+# Inputs left there by an earlier run are reused (get_inputs.R skips those
+# cities). Empty this folder after changing the code, the release or the data.
+N_OLD=$(find "$MAIN_TMP_DIR" -mindepth 2 -maxdepth 2 -type d | wc -l)
+if [ "$N_OLD" -gt 0 ]; then
+    echo "Note: $N_OLD city input folder(s) from earlier runs in $MAIN_TMP_DIR will be reused."
+fi
 
 # Slurm job configuration (per array task)
 JOB_NAME="uga"
