@@ -44,7 +44,7 @@ GPK_FILE="$DIR_CONFIG/cities_iso_task.gpkg"
 # Extract unique task IDs from CSV (column 3), remove quotes
 TASK_ID=$(tail -n +2 "$CONFIG_FILE" \
           | cut -d',' -f3 \
-          | tr -d '"' \
+          | tr -d '"\r' \
           | grep -v '^$' \
           | sort -u \
           | paste -sd, -)
