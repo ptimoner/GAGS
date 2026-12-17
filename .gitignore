@@ -1,10 +1,10 @@
 data/outputs/
-backupNY/
 data/inputs/tmp/
 data/inputs/pop_cache/
 .Rhistory
 .RData
 .Ruserdata
 .Rproj.user/
+images/
 log/
-xkx/
+/xkx/

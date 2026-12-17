@@ -1,41 +1,165 @@
-# HPC AccessMod Urban Green Areas Workflow README
+# Walking access to urban green space – AccessMod HPC workflow
 
-## Overview
+Walking time to the nearest green space for every city of the GHS Urban Centre
+Database (GHS-UCDB R2024A, 11,422 cities), separately for people aged 65+ and
+under 65, for two green-space definitions:
 
-This workflow allows analysing the access to Urban Green Areas in 12k cities around the world. It separates input preparation from the main AccessMod computation and supports job arrays for parallel execution.
+* **conservative** – parks and similar (park, recreation ground, village green, …)
+* **wide** – conservative plus forest, wood, grass, meadow, scrub
+  (following Battiston & Schifanella, 2024, Supplementary Table 1)
 
----
+Travel times are computed with [AccessMod](https://www.accessmod.org) (GRASS
+GIS based) on a Slurm cluster, inside Apptainer images.
 
-## Pulling the Apptainer Images
-
-In the HPC environment, first pull the required Apptainer images:
-
-```bash
-apptainer pull images/accessmod.sif docker://fredmoser/accessmod:5.9.0
-apptainer pull images/accessmodinputs.sif docker://ptimoner/accessmodinputs:0.2
-```
-
-These images contain all necessary dependencies for AccessMod and input preparation.
+<img width="983" height="509" alt="workflow" src="https://github.com/user-attachments/assets/beb4ef6b-1a96-4bef-9d77-f18c32032fcd" />
 
 ---
 
-## Running the Workflow
+## Repository content
 
-To start the workflow, navigate to the `/UGA` directory and run:
-
-```bash
-bash run.sh output_dir task_file
+```
+run.sh                      submits one Slurm array task per task_id
+sh/analysis.sh              one array task: get_inputs.R, then accessmod.R
+R/init.R                    set-up for get_inputs.R (packages, cities of the task)
+R/get_inputs.R              builds the AccessMod inputs of each city
+R/functions.R               helpers (Overture queries, filters, population, metrics)
+R/accessmod.R               travel time + population per minute, per city
+R/modified_amFunctions.R    AccessMod functions adapted to the HPC
+R/reset_tz.R                timezone fix for the HPC container
+config.json                 AccessMod analysis settings
+Dockerfile                  R environment of the input-preparation image
+data/inputs/
+  cities_iso_task.gpkg      city hulls with iso3 and task_id (11,422 cities)
+  cities_iso_task.csv       run configuration: ID_UC_G0, iso3, task_id
+  ghs_ucdb_theme_general_characteristics_globe_r2024a.gpkg
+                            GHS-UCDB R2024A city footprints (results are clipped to these)
+  scenarios/                walking speed per landcover class (6 scenarios)
+  worldpop_manual/xkx/      WorldPop 2025 rasters for Kosovo (not served by the WorldPop API)
 ```
 
-* `output_dir` : Directory where results will be saved.
-* `task_file`  : File containing the list of tasks (cities) to process.
+### City files
 
-### What happens:
+`cities_iso_task.gpkg` contains the **convex hulls of the GHS-UCDB R2024A
+footprints**. The ISO3 code of each city was taken from a global country raster
+at a point on the city surface, with a few manual fixes for countries with
+several codes. The 6 Hong Kong cities are coded `HKG` (WorldPop's China raster
+does not cover Hong Kong); the 6 Kosovo cities are coded `XKX`. Cities are
+grouped 10 per task (`task_id`).
 
-1. The script reads `task_file` and divides the cities into jobs for array submission.
-2. Each job prepares the inputs and temporary directories for AccessMod.
-3. The main AccessMod R script is launched for each job, with all necessary files bind-mounted.
-   
+### Data downloaded at run time (by `R/get_inputs.R`)
 
-<img width="983" height="509" alt="workflow-2" src="https://github.com/user-attachments/assets/beb4ef6b-1a96-4bef-9d77-f18c32032fcd" />
+| Data | Source | Use |
+|---|---|---|
+| Landcover | ESA WorldCover 2021, v200 (10 m, resampled to 20 m) | base landcover |
+| Elevation | `elevatr`, zoom 12 | slope for anisotropic walking |
+| Population | WorldPop 2025, 100 m, total and age 65+ (STAC API) | population per age group |
+| Green spaces, roads, water, rail, runways, military, airports | Overture Maps (OSM-sourced features only), release `2026-11-18.0` | green spaces and barriers |
 
+Overture removes old releases from S3: set `ovt_release` in `R/get_inputs.R`
+to a current release. The original 2026 run used `2026-09-23.0`; the rerun of
+the cities with more than 10 % missing population used `2026-11-18.0`.
+
+---
+
+## Requirements
+
+* A Slurm cluster with Apptainer and internet access from the compute nodes.
+* The two images, pulled into `images/` (or set `ACCESSMOD_IMAGE` /
+  `GETINPUTS_IMAGE` to other paths):
+
+```bash
+mkdir -p images
+apptainer pull images/accessmod.sif       docker://fredmoser/accessmod:5.9.0
+apptainer pull images/accessmodinputs.sif docker://ptimoner/accessmodinputs:0.3
+```
+
+---
+
+## Running
+
+```bash
+bash run.sh <output_dir> data/inputs/cities_iso_task.csv [run_name]
+```
+
+* `output_dir` – existing folder for the results
+* config CSV – cities to process (`ID_UC_G0`, `iso3`, `task_id`); a subset of
+  `cities_iso_task.csv` can be used to run only some cities.
+  `cities_iso_task.gpkg` must be in the same folder.
+* `run_name` – results folder inside `output_dir` (default: date and time)
+
+Slurm settings (partition, time, memory, CPUs) are at the top of `run.sh`
+(default: `shared-cpu`, 4 h, 30 GB, 3 CPUs per task of 10 cities).
+
+### What one array task does (`sh/analysis.sh`)
+
+1. **`R/get_inputs.R`** – for each city of the task, in a temporary folder
+   under `data/inputs/tmp/`:
+   * 3 km buffer around the city hull, local UTM zone, 20 m grid;
+   * **landcover**: WorldCover; water lines, water polygons, rail and runways
+     set to NA (impassable); WorldCover water (class 80) set to NA; roads
+     (classes 1001–1025) fill the NA cells they cross, so a road over a river
+     is a bridge; airports and military areas set to NA on top of everything;
+   * **population**: WorldPop 100 m, reprojected to 20 m keeping the totals,
+     split into 65+ and under 65; cached per country in `data/inputs/pop_cache/`;
+   * **green spaces**: Overture polygons ≥ 0.5 ha with public access, rasterized
+     at 20 m for each definition; the centres of their edge cells are the
+     AccessMod start points;
+   * green-space summary and landscape metrics written to the results.
+2. **`R/accessmod.R`** – for each city, definition and speed scenario:
+   anisotropic walking travel time (knight move, slope from the DEM, settings
+   in `config.json`) from the green-space edge points; green cells set to 0;
+   result clipped to the GHS-UCDB footprint; population per minute computed.
+   The temporary inputs are deleted afterwards.
+
+Cities whose results already exist are skipped, so a run can be resubmitted.
+
+### Speed scenarios
+
+`data/inputs/scenarios/travel_scenario_pop_<group>_<level>.csv` gives the
+walking speed (km/h) of every landcover class, for `65plus` and `under65` and
+three levels (`lower`, `normal`, `upper`). Every class that can appear in
+`landcover_merged.tif` (WorldCover classes and road classes) must be listed;
+a class without speed is impassable.
+
+---
+
+## Outputs
+
+```
+<output_dir>/<run_name>/
+  <ISO3>_<ID>/
+    <ID>_<ISO3>_greenspace_summary.csv      green-space polygons by type
+    conservative/ and wide/
+      travel_time_<group>_<level>.tif       minutes to the nearest green space (footprint only)
+      stats_<group>_<level>.csv             population per minute: zone (min), sum, cumSum
+      greenspace_city_metrics_<definition>.csv
+  log_errors.txt, log_errors_accessmod.txt, no_green_space.txt
+  slurm_reports/
+```
+
+A definition folder without results means the city has no green space of that
+definition. `no_green_space.txt` is appended to on every run; read it for the
+current run only.
+
+---
+
+## Known limitations
+
+* **Population without travel time (~3 % overall).** People on cells treated
+  as impassable (water, rail, military areas) or cut off from all green space
+  are not counted in the stats. About 1 point of this comes from the edge of
+  the footprint (100 m population vs 20 m mask). In ~0.5 % of cities more than
+  half of the population is missing, mostly because the green space lies
+  across a river or lake without a mapped bridge, or inside a military area.
+* **Barrier rules.** Every river, canal and stream line is impassable unless a
+  mapped road crosses it; dense canal networks can isolate parts of a city.
+* **Military areas and airports** override green space and roads.
+
+---
+
+## Data licences
+
+* GHS-UCDB R2024A – European Commission, Joint Research Centre, CC BY 4.0
+* WorldPop 2025 – WorldPop (University of Southampton), CC BY 4.0
+* ESA WorldCover 2021 – © ESA WorldCover project, CC BY 4.0
+* Overture Maps – OSM-derived features under ODbL (© OpenStreetMap contributors)
