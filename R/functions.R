@@ -443,8 +443,20 @@ check_inputs_exist <- function(iso_id, tmp_dir = TMP_DIR) {
 }
 
 
-# Using directly the rasterized green space raster instead of landcover_final and greenspace polygons
+# Class-level landscape metrics of green space (class 1) on the 0/1 raster
+# masked to the city footprint (NA outside, ignored by landscapemetrics).
+# Column `check`: 1 = computed; 2 = no green cell inside the footprint
+# (pland, np, pd, lpi, ed, te = 0, the other metrics undefined = NA);
+# 0 = the raster failed check_landscape() (all metrics NA).
 greenspace_metrics <- function (result_dir, greenspace_raster, city_id, iso3, suffix = "") {
+  no_metrics <- tibble(
+    city_id = city_id, iso3 = iso3,
+    ai = NA_real_, area_mn = NA_real_, area_sd = NA_real_, clumpy = NA_real_,
+    cohesion = NA_real_, ed = NA_real_, enn_mn = NA_real_, lpi = NA_real_,
+    lsi = NA_real_, np = NA_real_, pd = NA_real_, pland = NA_real_,
+    shape_mn = NA_real_, split = NA_real_, te = NA_real_,
+    check = 0
+  )
   # sanity check
   sanity_check <- check_landscape(greenspace_raster)
   if (sanity_check$OK == "✔") {
@@ -494,27 +506,13 @@ greenspace_metrics <- function (result_dir, greenspace_raster, city_id, iso3, su
              iso3 = iso3) %>%
       relocate(city_id, iso3) %>%
       mutate(check = 1)
+    # No green cell inside the footprint: no class-1 row from calculate_lsm()
+    if (nrow(greenspace_metrics_city) == 0) {
+      greenspace_metrics_city <- no_metrics %>%
+        mutate(pland = 0, np = 0, pd = 0, lpi = 0, ed = 0, te = 0, check = 2)
+    }
   } else {
-    greenspace_metrics_city <- tibble(
-      city_id = city_id,
-      iso3 = iso3,
-      ai = NA_real_,
-      area_mn = NA_real_,
-      area_sd = NA_real_,
-      clumpy = NA_real_,
-      cohesion = NA_real_,
-      ed = NA_real_,
-      enn_mn = NA_real_,
-      lpi = NA_real_,
-      lsi = NA_real_,
-      np = NA_real_,
-      pd = NA_real_,
-      pland = NA_real_,
-      shape_mn = NA_real_,
-      split = NA_real_,
-      te = NA_real_,
-      check = 0
-    )
+    greenspace_metrics_city <- no_metrics
   }
   fname <- if (nchar(suffix) > 0) glue("greenspace_city_metrics_{suffix}.csv") else "greenspace_city_metrics.csv"
   write.csv(greenspace_metrics_city, file.path(result_dir, fname), row.names = FALSE)

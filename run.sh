@@ -5,6 +5,8 @@
 #   config.csv: one row per city with columns ID_UC_G0, iso3, task_id
 #   run_name:   results folder inside output_dir (default: YYYYMMDDHHMMSS)
 #   One array task per task_id runs sh/analysis.sh (get_inputs + AccessMod).
+# MODE=metrics bash run.sh ...: runs sh/metrics.sh instead (green-space
+#   summary and metrics only, no AccessMod); use a new run_name.
 # Images: $RUN_DIR/images/{accessmod,accessmodinputs}.sif by default, or set
 #   ACCESSMOD_IMAGE / GETINPUTS_IMAGE to other paths.
 # =============================================================================
@@ -58,6 +60,14 @@ fi
 
 # Script location
 RUN_DIR=$(realpath $(dirname $0))
+
+# Full pipeline (default) or metrics only
+MODE="${MODE:-full}"
+case "$MODE" in
+    full)    TASK_SCRIPT="$RUN_DIR/sh/analysis.sh"; JOB_NAME="uga" ;;
+    metrics) TASK_SCRIPT="$RUN_DIR/sh/metrics.sh";  JOB_NAME="uga_metrics" ;;
+    *) echo "Unknown MODE=$MODE (full or metrics). Exiting."; exit 1 ;;
+esac
 
 # Is slurm management available (cluster)
 if command -v sinfo >/dev/null 2>&1
@@ -133,7 +143,6 @@ fi
 # e.g. for very large cities:
 #   JOB_TIME=24:00:00 PART_NAME=public-cpu JOB_MEM=60G bash run.sh ...
 # ARRAY_MAX: maximum number of tasks running at once (empty = no limit)
-JOB_NAME="uga"
 JOB_TIME="${JOB_TIME:-4:00:00}"
 PART_NAME="${PART_NAME:-shared-cpu}"
 JOB_NTASKS=1
@@ -171,6 +180,7 @@ echo "RESULTS_DIR: ${PARAM[5]}"
 echo "POP_CACHE_BASE: ${PARAM[6]}"
 echo "CITY_FOOTPRINT: ${PARAM[7]}"
 echo "MAIN_TMP_DIR: ${PARAM[8]}"
+echo "MODE: $MODE ($TASK_SCRIPT)"
 echo "SLURM: partition $PART_NAME, time $JOB_TIME, memory $JOB_MEM, $JOB_CPUS_TASK CPUs, max running: ${ARRAY_MAX:-no limit}"
 # Count the number of items in the parameter array
 NUM_JOBS=$(echo "$TASK_ID" | tr ',' '\n' | wc -l)
@@ -186,4 +196,4 @@ sbatch \
     --mem="$JOB_MEM" \
     --cpus-per-task="$JOB_CPUS_TASK" \
     --mail-type="$JOB_MAIL" \
-    "$RUN_DIR/sh/analysis.sh" "${PARAM[@]}"
+    "$TASK_SCRIPT" "${PARAM[@]}"

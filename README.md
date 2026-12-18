@@ -132,7 +132,8 @@ Overture release or data; `run.sh` prints how many old input folders it finds.
      definition also excludes paved and sand surfaces; rasterized at 20 m for
      each definition; the centres of their edge cells are the AccessMod start
      points;
-   * green-space summary and landscape metrics written to the results.
+   * green-space summary and landscape metrics written to the results, both
+     inside the GHS-UCDB footprint (cells outside it are NA for the metrics).
 2. **`R/accessmod.R`** – for each city, definition and speed scenario:
    anisotropic walking travel time (knight move, slope from the DEM, settings
    in `config.json`) from the green-space edge points; green cells set to 0;
@@ -174,7 +175,7 @@ a class without speed is impassable.
 ```
 <output_dir>/<run_name>/
   <ISO3>_<ID>/
-    <ID>_<ISO3>_greenspace_summary.csv      green-space polygons by type
+    <ID>_<ISO3>_greenspace_summary.csv      green-space polygons by type, area inside the footprint
     conservative/ and wide/
       travel_time_<group>_<level>.tif       minutes to the nearest green space (footprint only)
       stats_<group>_<level>.csv             population per minute: zone (min), sum, cumSum
@@ -186,6 +187,20 @@ a class without speed is impassable.
 
 A definition folder without results means the city has no green space of that
 definition.
+
+The summary rows (subtype × class × surface) can overlap: do not sum
+`pct_city_area`, use `pland` for the total green share. In the metrics file,
+`check` is 1 when computed, 2 when no green cell lies inside the footprint
+(`pland`, `np`, `pd`, `lpi`, `ed`, `te` = 0, the rest NA) and 0 when the
+raster failed `check_landscape()` (all NA).
+
+### Metrics-only run
+
+`MODE=metrics bash run.sh <output_dir> <config.csv> <new_run_name>` runs
+`sh/metrics.sh` instead of the full pipeline: the green-space queries,
+summary and metrics only (no DEM, WorldPop, barriers or AccessMod), written to
+the new results folder. Use it when only the metrics code changes, then
+compare and copy the files into the full run.
 
 The three logs are appended to by every task and every resubmission, one line
 per event: `time | ISO3_ID | step | message`.

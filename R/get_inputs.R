@@ -24,9 +24,15 @@
 #                       "missing" in make_remaining_config.R and can be rerun
 #   no_green_space.txt  every query worked but the city has no green space
 #                       (>= 0.5 ha) of either definition: nothing to compute
+#
+# Metrics-only mode (METRICS_ONLY=1, set by sh/metrics.sh; see run.sh, MODE=
+# metrics): only the green-space summary and metrics are written to /out; no
+# DEM, WorldPop, barriers or AccessMod inputs. Use a separate results folder.
 # =============================================================================
 
 source("/UGA/R/init.R")
+metrics_only <- Sys.getenv("METRICS_ONLY") == "1"
+if (metrics_only) message("METRICS_ONLY mode: green-space summary and metrics only")
 
 city_ids <- cities_chunk$ID_UC_G0
 
@@ -62,7 +68,7 @@ ovt_get <- function(...) {
 # Skip the current city: log it and remove its result and input folders
 skip_city <- function(file, step, msg) {
   log_city(file, city_key, step, msg)
-  unlink(result_dir, recursive = TRUE)
+  if (!metrics_only) unlink(result_dir, recursive = TRUE)
   unlink(out_dir, recursive = TRUE)
 }
 
@@ -110,7 +116,7 @@ for (city_id in city_ids) {
 
   # Check if inputs already exists in another directory (e.g. from a previous run)
   TMP_DIR <- "/UGA/data/inputs/tmp"   # = $RUN_DIR/data/inputs/tmp (bound in analysis.sh)
-  all_inputs <- check_inputs_exist(iso_id = city_key, tmp_dir = TMP_DIR)
+  all_inputs <- if (metrics_only) "" else check_inputs_exist(iso_id = city_key, tmp_dir = TMP_DIR)
   if (all_inputs != "") {
     message("Inputs already exist for city ID: ", city_id, " in directory: ", all_inputs)
     next
@@ -153,8 +159,9 @@ for (city_id in city_ids) {
 
   wc_city     <- if (length(cropped_list) == 1) cropped_list[[1]] else do.call(mosaic, cropped_list)
   wc_buf_utm  <- project(wc_city, utm_crs, method = "near", res = 20)  # buffered template (20 m)
-  wc_city_utm <- crop(wc_buf_utm, city_utm)                             # city-only (for population alignment)
+  wc_city_utm <- crop(wc_buf_utm, city_utm)   # bounding rectangle of the city hull (not masked); grid of the population rasters
 
+  if (!metrics_only) {
   # Download and clip the DEM -----------------------------------------------
   message("Downloading DEM data...")
   dem_r <- tryCatch(
@@ -233,6 +240,7 @@ for (city_id in city_ids) {
   pop_total_utm_10_corr <- pop_total_utm_10 * (total_orig / total_new)
   pop_u65_utm_10_corr   <- pop_u65_utm_10   * (u65_orig   / u65_new)
   pop_65pl_utm_10_corr  <- pop_65pl_utm_10  * (a65_orig   / a65_new)
+  }  # end if (!metrics_only): DEM and WorldPop
 
   # Overture extraction of roads, greenspaces and barriers ------------------
   # Use buffered bbox so features near the city edge are fully captured
@@ -366,12 +374,13 @@ for (city_id in city_ids) {
   # Green space summary CSV: number and area (km2) of polygons by
   # subtype x class x surface, for wide, conservative and wide-only
   # (summarise_greenspace_tags() in functions.R).
-  # Areas inside the city hull only (the polygons were clipped to the 3 km
-  # buffer), so that pct_city_area is relative to the same area.
-  city_area_km2 <- as.numeric(st_area(city_utm)) / 1e6
+  # Areas inside the GHS-UCDB footprint only (the polygons were clipped to the
+  # 3 km buffer around the hull), so that pct_city_area refers to the same
+  # area as the metrics and the zonal stats.
+  city_area_km2 <- as.numeric(st_area(city_footprint)) / 1e6
   gs_in_city <- NULL
   if (!is.null(gs_classified)) {
-    gs_in_city <- suppressWarnings(st_intersection(gs_classified, st_geometry(city_utm)))
+    gs_in_city <- suppressWarnings(st_intersection(gs_classified, st_geometry(city_footprint)))
     gs_in_city$area_m2 <- as.numeric(st_area(gs_in_city))
     gs_in_city <- gs_in_city[gs_in_city$area_m2 > 0, ]
   }
@@ -386,6 +395,7 @@ for (city_id in city_ids) {
   }
   # Rasterize green spaces -> full polygon raster (conservative def)
   message("Rasterizing green spaces...")
+  footprint_v <- vect(city_footprint)   # metrics are computed inside the footprint
   if (is.null(greenspace_cons)) {
     green_pts    <- st_as_sf(st_sfc(), crs = st_crs(city))
     green_r0     <- wc_buf_utm;  values(green_r0)      <- NA
@@ -393,11 +403,14 @@ for (city_id in city_ids) {
   } else {
     greens_cons_v  <- vect(greenspace_cons)
     green_r0       <- rasterize(greens_cons_v, wc_buf_utm,  field = 1, background = NA)
-    green_r0_city  <- crop(green_r0, wc_city_utm)   # city extent only — used for metrics
+    green_r0_city  <- crop(green_r0, wc_city_utm)   # hull rectangle, NA background: AccessMod input (not the metrics)
     writeRaster(green_r0_city, file.path(out_dir, "green_space_raster_conservative.tif"), overwrite = TRUE)
-    # 1/0 needed for metrics
+    # Metrics raster: 1 = green, 0 = not green inside the footprint, NA outside.
+    # crop() only cuts to the bounding rectangle: mask() to the footprint so
+    # landscapemetrics (which ignores NA) uses the footprint as the landscape.
+    # touches = FALSE keeps cells whose centre is inside, as r.mask does.
     green_r0_bin      <- rasterize(greens_cons_v, wc_buf_utm,  field = 1, background = 0)
-    green_r0_city_bin  <- crop(green_r0_bin, wc_city_utm)   # city extent only — used for metrics
+    green_r0_city_bin <- mask(crop(green_r0_bin, wc_city_utm), footprint_v, touches = FALSE)
   }
 
   # Rasterize wide green space definition
@@ -408,10 +421,10 @@ for (city_id in city_ids) {
   } else {
     greens_wide_v <- vect(greenspace_wide)
     green_r0_wide <- rasterize(greens_wide_v, wc_buf_utm, field = 1, background = NA)
-    green_r0_wide_city <- crop(green_r0_wide, wc_city_utm)   # city extent only — used for metrics
+    green_r0_wide_city <- crop(green_r0_wide, wc_city_utm)   # hull rectangle, NA background: AccessMod input (not the metrics)
     writeRaster(green_r0_wide_city, file.path(out_dir, "green_space_raster_wide.tif"), overwrite = TRUE)
     green_r0_wide_bin <- rasterize(greens_wide_v, wc_buf_utm, field = 1, background = 0)
-    green_r0_wide_city_bin <- crop(green_r0_wide_bin, wc_city_utm)
+    green_r0_wide_city_bin <- mask(crop(green_r0_wide_bin, wc_city_utm), footprint_v, touches = FALSE)
   }
 
   # Boundary cell centroids at 20 m = AccessMod start points ("facilities")
@@ -458,6 +471,13 @@ for (city_id in city_ids) {
     result_dir_wide         <- file.path(result_dir, "wide")
     dir.create(result_dir_wide, showWarnings = FALSE, recursive = TRUE)
     greenspace_metrics(result_dir_wide, green_r0_wide_city_bin, city_id, iso3, suffix = "wide")
+  }
+
+  if (metrics_only) {
+    sf::sf_use_s2(TRUE)
+    unlink(out_dir, recursive = TRUE)
+    message("Metrics done for city ID: ", city_id, " in ", round(difftime(Sys.time(), t1, units = "mins"), 2), " minutes")
+    next
   }
 
   # Roads -------------------------------------------------------------------
